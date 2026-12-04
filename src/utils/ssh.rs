@@ -238,12 +238,3 @@ pub async fn upload_pubkey_to_vps(
     conn.exec(&cmd).await?;
     Ok(())
 }
-
-pub fn get_editor_paths(editor: &str) -> Result<(&'static str, &'static str)> {
-    match editor {
-        "helix" => Ok((".config/helix", ".config/helix")),
-        "neovim" => Ok((".config/nvim", ".config/nvim")),
-        "vim" => Ok((".vimrc", ".vimrc")),
-        _ => Err(Error::Custom("Unsupported editor".into()).into()),
-    }
-}

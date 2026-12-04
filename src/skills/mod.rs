@@ -17,7 +17,7 @@ use osy_skill::Skill;
 #[serde(rename_all = "snake_case")]
 #[display(rename_all = "snake_case")]
 pub enum SkillKind {
-    /// Remote VPS infrastructure management (diagnostics, users, rsync file transfer, config sync).
+    /// Remote VPS infrastructure management (diagnostics, users, rsync file transfer).
     #[tool(
         name = "connect",
         description = "Opens an interactive SSH session to a remote VPS in a new terminal window."
@@ -33,10 +33,6 @@ pub enum SkillKind {
     #[tool(
         name = "transfer",
         description = "Uploads or downloads files/directories over SSH."
-    )]
-    #[tool(
-        name = "sync",
-        description = "Synchronizes editor configurations (Helix, Neovim, Vim) between local machine and VPS."
     )]
     #[tool(
         name = "ping",
