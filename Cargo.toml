@@ -1,0 +1,41 @@
+# Copyright (C) 2026 Bulat Sh. (fuderis) <synapdrake@ya.ru>
+#
+# This program is free software: you can redistribute it and/or modify
+# it under the terms of the GNU General Public License as published by
+# the Free Software Foundation, either version 3 of the License, or
+# (at your option) any later version.
+#
+# This program is distributed in the hope that it will be useful,
+# but WITHOUT ANY WARRANTY; without even the implied warranty of
+# MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE. See the
+# GNU General Public License for more details.
+#
+# You should have received a copy of the GNU General Public License
+# along with this program. If not, see <https://www.gnu.org/licenses/>.
+
+[package]
+name = "osy-infra"
+description = "Remote VPS infrastructure management."
+version = "0.1.0"
+edition = "2024"
+
+[dependencies]
+osy-share.workspace = true
+osy-skill.workspace = true
+
+tokio.workspace = true
+atoman.workspace = true
+macron.workspace = true
+rigging.workspace = true
+pearce.workspace = true
+anylm.workspace = true
+
+serde.workspace = true
+serde_json.workspace = true
+chrono.workspace = true
+regex.workspace = true
+rand.workspace = true
+
+russh = "0.63.3"
+russh-keys = "0.49.2"
+base64 = "0.23.1"
