@@ -15,7 +15,7 @@
 
 [package]
 name = "osy-infra"
-description = "Remote VPS infrastructure management."
+description = "Remote VPS infrastructure management agent."
 version = "0.1.0"
 edition = "2024"
 
