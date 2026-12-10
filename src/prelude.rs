@@ -2,7 +2,8 @@
 
 // Domain crates
 pub use crate::{config::Config, error::Error};
-pub use osy_share::{CommandResult, Dialog, Event, Id, ToolQuery};
+pub use osy_event::event;
+pub use osy_share::{CommandResult, Dialog, Event, Id, ScriptLang::*, ToolQuery};
 
 // Basic primitives
 pub use atoman::{

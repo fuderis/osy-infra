@@ -1,16 +1,13 @@
 use crate::{
     prelude::*,
-    utils::{self, SshConnection},
+    utils::{self, SshConnection, shell_quote},
 };
 
-use base64::{Engine, engine::general_purpose::STANDARD as BASE64};
 use russh_keys::ssh_key::rand_core::OsRng;
-use std::process::Stdio;
-use tokio::{
-    fs,
-    io::{AsyncBufReadExt, BufReader},
-    process::Command,
-};
+use tokio::fs;
+
+const SYSINFO_SCRIPT: &str = include_str!("../../scripts/sysinfo.sh");
+const HARDEN_SCRIPT: &str = include_str!("../../scripts/ssh_harden.sh");
 
 #[derive(Debug, Deserialize, Schema)]
 pub struct ConnectAction {
@@ -52,9 +49,9 @@ pub struct TransferAction {
     /// Direction of transfer.
     #[schema(variants = ["upload", "download"])]
     pub direction: String,
-    /// Local file path.
+    /// Local file or directory path.
     pub local_path: String,
-    /// Remote file path.
+    /// Remote file or directory path (`~/` is expanded on the server).
     pub remote_path: String,
     /// Target VPS host. Omit for default.
     pub host: Option<String>,
@@ -63,13 +60,19 @@ pub struct TransferAction {
 }
 
 #[derive(Debug, Deserialize, Schema)]
-pub struct SyncAction {
-    /// Editor to sync.
-    #[schema(variants = ["helix", "neovim", "vim"])]
-    pub editor: String,
-    /// Sync direction.
-    #[schema(variants = ["push", "pull"])]
-    pub direction: String,
+pub struct BashAction {
+    /// The bash script to run on the server (multi-line allowed). Runs as the login user (root by default).
+    pub script: String,
+    /// Target VPS host. Omit for default.
+    pub host: Option<String>,
+    /// Path to private SSH key file. Defaults to ~/.ssh/id_ed25519.
+    pub ssh_file: Option<String>,
+    /// Abort the script after this many seconds (default: 600).
+    pub timeout_secs: Option<u64>,
+}
+
+#[derive(Debug, Deserialize, Schema)]
+pub struct SetupAction {
     /// Target VPS host. Omit for default.
     pub host: Option<String>,
     /// Path to private SSH key file. Defaults to ~/.ssh/id_ed25519.
@@ -82,7 +85,7 @@ pub struct PingAction {
     pub target: Option<String>,
     /// Optional IP override if target is specified as domain name.
     pub ip: Option<String>,
-    /// Number of ICMP echo requests to send (default: 4).
+    /// Number of ICMP echo requests to send (default: 4, max: 100).
     pub count: Option<usize>,
 }
 
@@ -100,8 +103,26 @@ pub struct RouteAction {
     pub target: Option<String>,
     /// Optional IP override.
     pub ip: Option<String>,
-    /// Number of MTR cycles (default: 10).
+    /// Number of MTR cycles (default: 10, max: 100).
     pub count: Option<usize>,
+}
+
+/// Keeps the last `max` characters (output of long scripts can be huge).
+fn tail_chars(s: &str, max: usize) -> String {
+    let count = s.chars().count();
+    if count <= max {
+        s.to_string()
+    } else {
+        format!(
+            "[...truncated...]\n{}",
+            s.chars().skip(count - max).collect::<String>()
+        )
+    }
+}
+
+/// `sh -c '<script>'` with the right privilege prefix for this connection.
+fn sh_c(conn: &SshConnection, script: &str) -> String {
+    format!("{}sh -c {}", conn.sudo(), shell_quote(script))
 }
 
 #[log()]
@@ -109,105 +130,80 @@ pub async fn handle_connect(tx: Sender<Bytes>, query: ToolQuery<ConnectAction>) 
     let ToolQuery { payload, .. } = query;
 
     let host = utils::resolve_host(payload.host.as_deref())?;
+    // `ssh user@host:port` is not valid syntax, so split the host string properly.
+    let (user, hostname, port) = utils::parse_host_string(&host)?;
+    let identity = payload
+        .ssh_file
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
 
-    tx.send(
-        Event::Thinking(format!(
-            "Opening SSH session to `{host}` in a new terminal window..."
-        ))
-        .into(),
-    )
-    .await?;
+    event!(Thinking(
+        "Opening SSH session to `{host}` in a new terminal window..."
+    ))?;
 
-    let mut ssh_args = vec![host.clone()];
-    if let Some(ref identity) = payload.ssh_file {
-        let path = utils::expand_home(identity);
-        ssh_args.push("-i".to_string());
-        ssh_args.push(path.to_string_lossy().to_string());
-    }
-
-    let ssh_cmd = format!("ssh {}", ssh_args.join(" "));
-    let bash_cmd = format!("{ssh_cmd}; exec bash");
-
-    #[allow(unused)]
-    let mut child_res = Err(std::io::Error::new(
-        std::io::ErrorKind::NotFound,
-        "No suitable terminal emulator found",
-    ));
-
-    #[cfg(target_os = "macos")]
-    {
-        child_res = Command::new("osascript")
-            .arg("-e")
-            .arg(format!(
-                "tell application \"Terminal\" to do script \"{ssh_cmd}\""
-            ))
-            .spawn();
-    }
-
-    #[cfg(target_os = "linux")]
-    {
-        child_res = Command::new("kgx")
-            .args(["-e", "bash", "-c", &bash_cmd])
-            .spawn();
-
-        if child_res.is_err() {
-            child_res = Command::new("xdg-terminal-exec")
-                .args(["bash", "-c", &bash_cmd])
-                .spawn();
-        }
-
-        if child_res.is_err() {
-            if let Ok(term) = std::env::var("TERMINAL") {
-                child_res = Command::new(&term)
-                    .args(["-e", "bash", "-c", &bash_cmd])
-                    .spawn();
+    // The terminal has to open on the USER's computer, so this is a script for the client.
+    let script = match utils::client_os(&tx).await {
+        utils::ClientOs::Windows => {
+            let mut ssh = format!("ssh -p {port}");
+            if let Some(id) = identity {
+                ssh.push_str(&format!(" -i \"{}\"", id.replace('"', "")));
             }
+            ssh.push_str(&format!(" {}@{}", user.replace('"', ""), hostname.replace('"', "")));
+            format!("start \"\" cmd /K {ssh}")
         }
-
-        if child_res.is_err() {
-            let terms: &[(&str, Vec<&str>)] = &[
-                ("x-terminal-emulator", vec!["-e", &ssh_cmd]),
-                ("ptyxis", vec!["--", "bash", "-c", &bash_cmd]),
-                ("gnome-terminal", vec!["--", "bash", "-c", &bash_cmd]),
-                ("konsole", vec!["-e", "bash", "-c", &bash_cmd]),
-                ("xfce4-terminal", vec!["-e", &ssh_cmd]),
-                ("alacritty", vec!["-e", "bash", "-c", &bash_cmd]),
-                ("kitty", vec!["bash", "-c", &bash_cmd]),
-                ("xterm", vec!["-e", &ssh_cmd]),
-            ];
-
-            for (binary, args) in terms {
-                let res = Command::new(binary).args(args).spawn();
-                if res.is_ok() {
-                    child_res = res;
-                    break;
-                }
+        _ => {
+            // one string: it is stored in a variable and run by `bash -c` inside the new window,
+            // so `~/` of the key path expands there, on the client
+            let mut ssh = format!("ssh -p {port}");
+            if let Some(id) = identity {
+                ssh.push_str(&format!(" -i {}", utils::remote_path_expr(id)));
             }
+            ssh.push_str(&format!(" {}", shell_quote(&format!("{user}@{hostname}"))));
+            TERMINAL_SCRIPT.replace("@SSH@", &shell_quote(&ssh))
         }
+    };
+
+    let out = utils::run_client(&tx, &script, utils::QUICK).await?;
+    if !out.success() {
+        let detail = if out.stderr.trim().is_empty() {
+            out.stdout.trim()
+        } else {
+            out.stderr.trim()
+        };
+        return Err(Error::Custom(format!("Failed to launch new terminal process: {detail}")).into());
     }
 
-    #[cfg(target_os = "windows")]
-    {
-        child_res = Command::new("cmd")
-            .args(["/C", "start", "cmd", "/K", &ssh_cmd])
-            .spawn();
-    }
-
-    match child_res {
-        Ok(_) => {
-            tx.send(
-                Event::Answer(format!(
-                    "Opened new window with SSH connection to `{host}`."
-                ))
-                .into(),
-            )
-            .await?;
-            info!("Spawned new terminal SSH session for host '{host}'.");
-            Ok(())
-        }
-        Err(e) => Err(Error::Custom(format!("Failed to launch new terminal process: {e}")).into()),
-    }
+    event!(Answer("Opened new window with SSH connection to `{host}`."))?;
+    info!("Opened a terminal SSH session for host '{host}'.");
+    Ok(())
 }
+
+/// Opens `@SSH@` in a new terminal window on the client (macOS Terminal, or the first terminal
+/// emulator found on Linux). The window is detached, so the script returns immediately.
+const TERMINAL_SCRIPT: &str = r#"ssh_cmd=@SSH@
+if [ "$(uname -s)" = Darwin ]; then
+  esc=${ssh_cmd//\\/\\\\}
+  esc=${esc//\"/\\\"}
+  osascript -e "tell application \"Terminal\" to do script \"$esc\"" >/dev/null && exit 0
+  echo "Failed to open Terminal.app" >&2
+  exit 1
+fi
+cmd="$ssh_cmd; exec bash"
+launch() { command -v "$1" >/dev/null 2>&1 || return 1; nohup "$@" >/dev/null 2>&1 & return 0; }
+launch kgx -e bash -c "$cmd" && exit 0
+launch xdg-terminal-exec bash -c "$cmd" && exit 0
+if [ -n "${TERMINAL:-}" ]; then launch "$TERMINAL" -e bash -c "$cmd" && exit 0; fi
+launch x-terminal-emulator -e bash -c "$cmd" && exit 0
+launch ptyxis -- bash -c "$cmd" && exit 0
+launch gnome-terminal -- bash -c "$cmd" && exit 0
+launch konsole -e bash -c "$cmd" && exit 0
+launch xfce4-terminal -x bash -c "$cmd" && exit 0
+launch alacritty -e bash -c "$cmd" && exit 0
+launch kitty bash -c "$cmd" && exit 0
+launch xterm -e bash -c "$cmd" && exit 0
+echo "No suitable terminal emulator found" >&2
+exit 1"#;
 
 #[log()]
 pub async fn handle_info(tx: Sender<Bytes>, query: ToolQuery<InfoAction>) -> Result<()> {
@@ -215,84 +211,78 @@ pub async fn handle_info(tx: Sender<Bytes>, query: ToolQuery<InfoAction>) -> Res
 
     let host = utils::resolve_host(payload.host.as_deref())?;
 
-    tx.send(Event::Thinking(format!("Connecting to `{host}` via SSH...")).into())
-        .await?;
+    event!(Thinking("Connecting to `{host}` via SSH..."))?;
     let mut conn = SshConnection::connect(&host, payload.ssh_file.as_deref()).await?;
 
-    tx.send(Event::Thinking("Fetching OS info, uptime, and load average...".into()).into())
-        .await?;
-    let os = conn
-        .exec("(lsb_release -d 2>/dev/null | cut -f2- || grep PRETTY_NAME /etc/os-release | cut -d= -f2 | tr -d '\"')")
-        .await?;
+    event!(Thinking("Collecting diagnostics..."))?;
+    let raw = conn
+        .exec_with_input("sh -s", SYSINFO_SCRIPT.as_bytes())
+        .await?
+        .check()?
+        .stdout;
 
-    let uptime = conn
-        .exec("uptime -p 2>/dev/null | sed 's/^up //' || echo unknown")
-        .await?;
+    let mut values: HashMap<String, String> = HashMap::new();
+    for line in raw.lines() {
+        if let Some((k, v)) = line.split_once('=') {
+            values.insert(k.trim().to_string(), v.trim().to_string());
+        }
+    }
 
-    let load_avg = conn
-        .exec("uptime | awk -F'load average:' '{print $2}'")
-        .await?;
+    let rows = [
+        ("OS", "os"),
+        ("Kernel", "kernel"),
+        ("Uptime", "uptime"),
+        ("CPU", "cpu_model"),
+        ("CPU cores", "cpu_cores"),
+        ("CPU usage (1s)", "cpu_usage"),
+        ("Load average", "load"),
+        ("RAM (used / total)", "ram"),
+        ("RAM available", "ram_available"),
+        ("Swap (used / total)", "swap"),
+        ("Disk / (used / total)", "disk"),
+        ("Failed services", "failed_services"),
+        ("Running services", "running_services"),
+        ("Listening TCP ports", "listening_tcp"),
+        ("Xray", "xray"),
+    ];
 
-    tx.send(Event::Thinking("Fetching memory and disk usage...".into()).into())
-        .await?;
-    let ram = conn
-        .exec("free -h | awk '/^Mem:/ {printf \"%s / %s\", $3, $2}'")
-        .await?;
+    let mut table =
+        format!("## System Info for `{host}`\n\n| Parameter | Value |\n|:----------|:------|\n");
+    for (label, key) in rows {
+        let value = values.get(key).map(String::as_str).unwrap_or("n/a");
+        table.push_str(&format!(
+            "| {label} | {} |\n",
+            if value.is_empty() { "n/a" } else { value }
+        ));
+    }
 
-    let ram_avail = conn.exec("free -h | awk '/^Mem:/ {print $7}'").await?;
-
-    let swap = conn
-        .exec("free -h | awk '/^Swap:/ {printf \"%s / %s\", $3, $2}'")
-        .await?;
-
-    let disk = conn
-        .exec("df -h / | awk 'NR==2 {printf \"%s / %s (%s)\", $3, $2, $5}'")
-        .await?;
-
-    tx.send(Event::Thinking("Checking failed systemd services...".into()).into())
-        .await?;
-    let failed_raw = conn
-        .exec("systemctl --failed --plain --no-legend 2>/dev/null || true")
-        .await?;
-
-    let failed = if failed_raw.trim().is_empty() {
-        "None".to_string()
-    } else {
-        failed_raw
-            .lines()
-            .map(|l| l.split_whitespace().next().unwrap_or(l))
-            .collect::<Vec<_>>()
-            .join(", ")
-    };
-
-    tx.send(Event::Thinking("Composing system info table...".into()).into())
-        .await?;
-    let table = format!(
-        "## System Info for `{host}`\n\n\
-         | Parameter | Value |\n\
-         |:----------|:------|\n\
-         | OS | {} |\n\
-         | Uptime | {} |\n\
-         | Load average | {} |\n\
-         | RAM (used / total) | {} |\n\
-         | RAM available | {} |\n\
-         | Swap (used / total) | {} |\n\
-         | Disk (used / total) | {} |\n\
-         | Failed services | {} |\n",
-        os.trim(),
-        uptime.trim(),
-        load_avg.trim(),
-        ram.trim(),
-        ram_avail.trim(),
-        swap.trim(),
-        disk.trim(),
-        failed,
-    );
-
-    tx.send(Event::Answer(table).into()).await?;
+    event!(Answer(table))?;
     info!("Fetched system info for host '{host}'.");
 
     Ok(())
+}
+
+/// Creates the private key file readable by its owner only.
+#[cfg(unix)]
+fn create_private_file(path: &Path) -> std::io::Result<std::fs::File> {
+    use std::os::unix::fs::OpenOptionsExt;
+    std::fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .mode(0o600)
+        .open(path)
+}
+
+#[cfg(not(unix))]
+fn create_private_file(path: &Path) -> std::io::Result<std::fs::File> {
+    std::fs::File::create(path)
+}
+
+fn required<'a>(value: &'a Option<String>, name: &str) -> Result<&'a str> {
+    match value.as_deref().map(str::trim) {
+        Some(v) if !v.is_empty() => Ok(v),
+        _ => Err(Error::Custom(format!("Missing '{name}' parameter")).into()),
+    }
 }
 
 #[log()]
@@ -302,72 +292,66 @@ pub async fn handle_user(tx: Sender<Bytes>, query: ToolQuery<UserAction>) -> Res
     let host = utils::resolve_host(payload.host.as_deref())?;
     let identity = payload.ssh_file.as_deref();
 
-    tx.send(
-        Event::Thinking(format!(
-            "Connecting to `{host}` via SSH for user management..."
-        ))
-        .into(),
-    )
-    .await?;
+    // validate the cheap things before opening a connection
+    if payload.action != "list" {
+        validate_user_payload(&payload)?;
+    }
+
+    event!(Thinking(
+        "Connecting to `{host}` via SSH for user management..."
+    ))?;
     let mut conn = SshConnection::connect(&host, identity).await?;
 
     match payload.action.as_str() {
         "list" => {
-            tx.send(Event::Thinking("Fetching user list from /etc/passwd...".into()).into())
-                .await?;
-            let cmd = "awk -F: '$3 >= 1000 && $3 < 60000 {print $1}' /etc/passwd";
-            let output = conn.exec(cmd).await?;
-            tx.send(
-                Event::Answer(format!(
-                    "Users on `{host}`:\n{}",
-                    if output.trim().is_empty() {
-                        "No regular users found.".to_string()
-                    } else {
-                        output
-                    }
-                ))
-                .into(),
-            )
-            .await?;
+            event!(Thinking("Fetching users and their groups..."))?;
+            let script = r#"{ echo root; getent passwd | awk -F: '$3 >= 1000 && $3 < 60000 {print $1}'; } | while read -r u; do printf '%s: %s\n' "$u" "$(id -nG "$u" | tr ' ' ',')"; done"#;
+            let output = conn.exec(&sh_c(&conn, script)).await?;
+            event!(Answer("Users on `{host}` (user: groups):\n{output}"))?;
         }
 
         "create" => {
-            let user = payload
-                .username
-                .as_deref()
-                .ok_or_else(|| Error::Custom("Missing 'username' parameter".into()))?;
+            let user = required(&payload.username, "username")?;
 
-            tx.send(Event::Thinking(format!("Creating user `{user}` on `{host}`...")).into())
-                .await?;
-            let mut cmd = format!("sudo useradd -m -s /bin/bash '{user}'");
+            event!(Thinking("Creating user `{user}` on `{host}`..."))?;
+            let mut script = format!(
+                r#"u={u}
+if id "$u" >/dev/null 2>&1; then echo "user $u already exists" >&2; exit 1; fi
+useradd -m -s /bin/bash "$u""#,
+                u = shell_quote(user)
+            );
             if payload.sudo.unwrap_or(false) {
-                cmd.push_str(&format!(" && sudo usermod -aG sudo '{user}'"));
+                script.push_str(
+                    "\ng=sudo; getent group sudo >/dev/null || g=wheel\nusermod -aG \"$g\" \"$u\"",
+                );
             }
-            conn.exec(&cmd).await?;
-            tx.send(
-                Event::Answer(format!("User `{user}` created successfully on `{host}`.")).into(),
-            )
-            .await?;
+            conn.exec(&sh_c(&conn, &script)).await?;
+            event!(Answer("User `{user}` created successfully on `{host}`."))?;
         }
 
         "remove" => {
-            let user = payload
-                .username
-                .as_deref()
-                .ok_or_else(|| Error::Custom("Missing 'username' parameter".into()))?;
+            let user = required(&payload.username, "username")?;
 
-            let confirmation = Dialog::confirm(
-                &tx,
-                format!("Are you sure you want to delete user `{user}` from `{host}`?"),
-                Some(Confirm::No),
-                Duration::from_secs(120),
-            )
-            .await?;
+            if user == "root" || user == conn.user() {
+                return Err(Error::Custom(format!(
+                    "Refusing to remove `{user}`: it is root or the account used for this connection."
+                ))
+                .into());
+            }
+
+            let confirmation = event!(
+                Dialog::confirm(
+                    format!(
+                        "Are you sure you want to delete user `{user}` and their home directory from `{host}`?"
+                    ),
+                    Some(Confirm::No)
+                ),
+                120,
+            )?;
 
             match confirmation {
                 Some(Confirm::No) => {
-                    tx.send(Event::Answer("User removal cancelled.".to_string()).into())
-                        .await?;
+                    event!(Answer("User removal cancelled."))?;
                     return Ok(());
                 }
                 None => {
@@ -376,98 +360,61 @@ pub async fn handle_user(tx: Sender<Bytes>, query: ToolQuery<UserAction>) -> Res
                 _ => {}
             }
 
-            tx.send(
-                Event::Thinking(format!(
-                    "Killing active sessions and removing user `{user}` from `{host}`..."
-                ))
-                .into(),
-            )
-            .await?;
-            let cleanup_cmd = format!(
-                "sudo pkill -u '{user}' || true; \
-                     sudo systemctl stop user@{user}.service || true; \
-                     sudo userdel -r -f '{user}'"
+            event!(Thinking(
+                "Killing active sessions and removing user `{user}` from `{host}`..."
+            ))?;
+            let script = format!(
+                r#"u={u}
+pkill -KILL -u "$u" || true
+loginctl terminate-user "$u" 2>/dev/null || true
+userdel -r -f "$u""#,
+                u = shell_quote(user)
             );
-
-            conn.exec(&cleanup_cmd).await?;
-            tx.send(
-                Event::Answer(format!(
-                    "Active sessions killed and user `{user}` removed successfully from `{host}`."
-                ))
-                .into(),
-            )
-            .await?;
+            conn.exec(&sh_c(&conn, &script)).await?;
+            event!(Answer(
+                "Active sessions killed and user `{user}` removed successfully from `{host}`."
+            ))?;
         }
 
         "add_ssh_key" => {
-            let user = payload
-                .username
-                .as_deref()
-                .ok_or_else(|| Error::Custom("Missing `username` parameter".into()))?;
-            let pubkey = payload
-                .pubkey
-                .ok_or_else(|| Error::Custom("Missing pubkey parameter".into()))?;
+            let user = required(&payload.username, "username")?;
+            let pubkey = required(&payload.pubkey, "pubkey")?;
 
-            tx.send(
-                Event::Thinking(format!(
-                    "Uploading SSH public key for user `{user}` on `{host}`..."
-                ))
-                .into(),
-            )
-            .await?;
-            utils::upload_pubkey_to_vps(&mut conn, user, &pubkey).await?;
-            tx.send(Event::Answer(format!("SSH key added for user `{user}`.")).into())
-                .await?;
+            event!(Thinking(
+                "Uploading SSH public key for user `{user}` on `{host}`..."
+            ))?;
+            utils::upload_pubkey_to_vps(&mut conn, user, pubkey).await?;
+            event!(Answer("SSH key added for user `{user}`."))?;
         }
 
         "add_ssh_key_from_file" => {
-            let user = payload
-                .username
-                .as_deref()
-                .ok_or_else(|| Error::Custom("Missing 'username' parameter".into()))?;
-            let raw_path = payload
-                .key_path
-                .ok_or_else(|| Error::Custom("Missing key_path parameter".into()))?;
-            let path = utils::expand_home(&raw_path);
+            let user = required(&payload.username, "username")?;
+            let raw_path = required(&payload.key_path, "key_path")?;
+            let path = utils::expand_home(raw_path);
 
-            tx.send(
-                Event::Thinking(format!("Reading public key from `{}`...", path.display())).into(),
-            )
-            .await?;
+            event!(Thinking("Reading public key from `{}`...", path.display()))?;
             let pubkey = fs::read_to_string(&path).await.map_err(|e| {
                 Error::Custom(format!(
-                    "Failed to read public key file `{}`: {e}",
+                    "Failed to read public key file `{}` (it must be the .pub file): {e}",
                     path.display()
                 ))
             })?;
 
-            tx.send(
-                Event::Thinking(format!(
-                    "Uploading SSH key from `{}` for user `{user}` on `{host}`...",
-                    path.display()
-                ))
-                .into(),
-            )
-            .await?;
+            event!(Thinking(
+                "Uploading SSH key from `{}` for user `{user}` on `{host}`...",
+                path.display()
+            ))?;
             utils::upload_pubkey_to_vps(&mut conn, user, &pubkey).await?;
-            tx.send(
-                Event::Answer(format!(
-                    "SSH key from `{}` uploaded for user `{user}`.",
-                    path.display()
-                ))
-                .into(),
-            )
-            .await?;
+            event!(Answer(
+                "SSH key from `{}` uploaded for user `{user}`.",
+                path.display()
+            ))?;
         }
 
         "generate_ssh_key" => {
-            let user = payload
-                .username
-                .as_deref()
-                .ok_or_else(|| Error::Custom("Missing 'username' parameter".into()))?;
+            let user = required(&payload.username, "username")?;
 
-            tx.send(Event::Thinking("Generating ED25519 keypair via russh...".into()).into())
-                .await?;
+            event!(Thinking("Generating ED25519 keypair via russh..."))?;
             let private_key =
                 russh_keys::PrivateKey::random(&mut OsRng, russh_keys::Algorithm::Ed25519)
                     .map_err(|e| {
@@ -480,16 +427,25 @@ pub async fn handle_user(tx: Sender<Bytes>, query: ToolQuery<UserAction>) -> Res
             let ssh_dir = PathBuf::from(home).join(".ssh");
             fs::create_dir_all(&ssh_dir).await?;
 
-            let nonce = utils::generate_nonce();
-            let key_name = format!("{user}@{host}_{nonce}");
+            // file-system friendly name: no `@`, `:` or brackets from the host string
+            let safe_host: String = conn
+                .host()
+                .chars()
+                .map(|c| {
+                    if c.is_ascii_alphanumeric() || c == '.' || c == '-' {
+                        c
+                    } else {
+                        '_'
+                    }
+                })
+                .collect();
+            let key_name = format!("osy_{user}_{safe_host}_{}", Utc::now().timestamp());
             let priv_key_path = ssh_dir.join(&key_name);
             let pub_key_path = ssh_dir.join(format!("{key_name}.pub"));
 
-            tx.send(
-                Event::Thinking(format!("Saving keypair to `{}`...", ssh_dir.display())).into(),
-            )
-            .await?;
-            let mut priv_file = std::fs::File::create(&priv_key_path)
+            event!(Thinking("Saving keypair to `{}`...", ssh_dir.display()))?;
+            // 0600: a world-readable private key is both insecure and refused by OpenSSH
+            let mut priv_file = create_private_file(&priv_key_path)
                 .map_err(|e| Error::Custom(format!("Failed to create private key file: {e}")))?;
             russh_keys::encode_pkcs8_pem(&private_key, &mut priv_file)
                 .map_err(|e| Error::Custom(format!("Failed to write private key to file: {e}")))?;
@@ -499,60 +455,52 @@ pub async fn handle_user(tx: Sender<Bytes>, query: ToolQuery<UserAction>) -> Res
                 .to_openssh()
                 .map_err(|e| Error::Custom(format!("Failed to format public key: {e}")))?;
 
-            fs::write(&pub_key_path, format!("{pubkey_str} {user}@{host}\n")).await?;
+            fs::write(&pub_key_path, format!("{pubkey_str} {user}@{safe_host}\n")).await?;
 
-            tx.send(
-                Event::Thinking(format!(
-                    "Authorizing public key for user `{user}` on `{host}`..."
-                ))
-                .into(),
-            )
-            .await?;
+            event!(Thinking(
+                "Authorizing public key for user `{user}` on `{host}`..."
+            ))?;
             utils::upload_pubkey_to_vps(&mut conn, user, &pubkey_str).await?;
 
-            tx.send(
-                Event::Answer(format!(
-                    "Generated ED25519 keypair via russh:\n\
-                 - Private key: {}\n\
-                 - Public key: {}\n\
-                 Successfully authorized key for user `{user}` on `{host}`.",
-                    priv_key_path.display(),
-                    pub_key_path.display()
-                ))
-                .into(),
-            )
-            .await?;
+            event!(Answer(
+                "Generated ED25519 keypair via russh:\n\
+                     - Private key: {}\n\
+                     - Public key: {}\n\
+                     Authorized for user `{user}` on `{host}`. Use it with `ssh_file: {}`.",
+                priv_key_path.display(),
+                pub_key_path.display(),
+                priv_key_path.display()
+            ))?;
         }
 
         "set_sudo" => {
-            let user = payload
-                .username
-                .as_deref()
-                .ok_or_else(|| Error::Custom("Missing 'username' parameter".into()))?;
+            let user = required(&payload.username, "username")?;
             let grant = payload
                 .sudo
                 .ok_or_else(|| Error::Custom("Missing 'sudo' boolean parameter".into()))?;
 
             let action_str = if grant { "Granting" } else { "Revoking" };
-            tx.send(
-                Event::Thinking(format!(
-                    "{action_str} sudo privileges for user `{user}` on `{host}`..."
-                ))
-                .into(),
-            )
-            .await?;
+            event!(Thinking(
+                "{action_str} sudo privileges for user `{user}` on `{host}`..."
+            ))?;
 
-            let cmd = if grant {
-                format!("sudo usermod -aG sudo '{user}'")
-            } else {
-                format!("sudo gpasswd -d '{user}' sudo")
-            };
-
-            conn.exec(&cmd).await?;
+            // the admin group is `sudo` on Debian-likes and `wheel` on RHEL/Arch
+            let script = format!(
+                r#"u={u}
+g=sudo; getent group sudo >/dev/null || g=wheel
+{action}"#,
+                u = shell_quote(user),
+                action = if grant {
+                    r#"usermod -aG "$g" "$u""#
+                } else {
+                    r#"if id -nG "$u" | tr ' ' '\n' | grep -qx "$g"; then gpasswd -d "$u" "$g"; fi"#
+                }
+            );
+            conn.exec(&sh_c(&conn, &script)).await?;
             let status_str = if grant { "granted to" } else { "revoked from" };
             let msg = format!("Sudo privileges {status_str} user `{user}`.");
 
-            tx.send(Event::Answer(msg).into()).await?;
+            event!(Answer(msg))?;
         }
 
         _ => return Err(Error::Custom("Invalid user payload.".into()).into()),
@@ -565,99 +513,131 @@ pub async fn handle_user(tx: Sender<Bytes>, query: ToolQuery<UserAction>) -> Res
     Ok(())
 }
 
+/// Input checks that don't need a connection.
+fn validate_user_payload(payload: &UserAction) -> Result<()> {
+    if let Some(user) = payload.username.as_deref() {
+        utils::validate_username(user.trim())?;
+    }
+    if payload.action == "add_ssh_key" {
+        utils::validate_pubkey(required(&payload.pubkey, "pubkey")?)?;
+    }
+    Ok(())
+}
+
+/// Upload, run on the client: a directory is packed with `tar` and unpacked on the server, a file
+/// goes through a temp name first so a broken transfer never leaves a truncated file.
+const UPLOAD_SCRIPT: &str = r#"set -eo pipefail
+rssh() { ssh @SSHOPTS@ @TARGET@ "$@"; }
+src=@LOCAL@
+if [ -d "$src" ]; then
+  tar -czf - -C "$src" . | rssh @DIR_CMD@
+elif [ -f "$src" ]; then
+  rssh @FILE_CMD@ < "$src"
+else
+  echo "Cannot access $src" >&2
+  exit 2
+fi
+echo OSY_DONE"#;
+
+/// Download, run on the client: tells a directory from a file on the server first.
+const DOWNLOAD_SCRIPT: &str = r#"set -eo pipefail
+rssh() { ssh @SSHOPTS@ @TARGET@ "$@"; }
+dst=@LOCAL@
+rc=0
+rssh @TEST_CMD@ || rc=$?
+if [ "$rc" -eq 0 ]; then
+  mkdir -p "$dst"
+  rssh @DIR_CMD@ | tar -xzf - -C "$dst"
+elif [ "$rc" -eq 1 ]; then
+  mkdir -p "$(dirname "$dst")"
+  if rssh @FILE_CMD@ > "$dst.osy-part"; then
+    mv -f "$dst.osy-part" "$dst"
+  else
+    rm -f "$dst.osy-part"
+    exit 1
+  fi
+else
+  echo "SSH connection failed (exit status $rc)" >&2
+  exit "$rc"
+fi
+echo OSY_DONE"#;
+
+/// Files are moved by the client's own `ssh` + `tar`: the local path belongs to the user's
+/// computer, which is not necessarily the machine the agent runs on.
 #[log()]
 pub async fn handle_transfer(tx: Sender<Bytes>, query: ToolQuery<TransferAction>) -> Result<()> {
     let ToolQuery { payload, .. } = query;
 
     let host = utils::resolve_host(payload.host.as_deref())?;
-
-    tx.send(
-        Event::Thinking(format!(
-            "Connecting to `{host}` via SSH for file transfer..."
-        ))
-        .into(),
-    )
-    .await?;
-    let mut conn = SshConnection::connect(&host, payload.ssh_file.as_deref()).await?;
-
-    let local_path = utils::expand_home(&payload.local_path);
-    let remote_path = payload.remote_path.as_str();
-
-    match payload.direction.as_str() {
-        "upload" => {
-            tx.send(
-                Event::Thinking(format!("Reading local file `{}`...", local_path.display())).into(),
-            )
-            .await?;
-            let content = fs::read(&local_path).await.map_err(|e| {
-                Error::Custom(format!(
-                    "Failed to read local file `{}`: {e}",
-                    local_path.display()
-                ))
-            })?;
-
-            tx.send(
-                Event::Thinking(format!(
-                    "Encoding and uploading `{}` to `{remote_path}` on `{host}`...",
-                    local_path.display()
-                ))
-                .into(),
-            )
-            .await?;
-            let encoded = BASE64.encode(content);
-            let cmd = format!(
-                "mkdir -p $(dirname '{remote_path}') && echo '{encoded}' | base64 -d > '{remote_path}'"
-            );
-            conn.exec(&cmd).await?;
-
-            tx.send(
-                Event::Answer(format!(
-                    "Uploaded `{}` to `{remote_path}` on {host}",
-                    local_path.display()
-                ))
-                .into(),
-            )
-            .await?;
-        }
-
-        "download" => {
-            tx.send(
-                Event::Thinking(format!("Downloading `{remote_path}` from `{host}`...")).into(),
-            )
-            .await?;
-            let cmd = format!("base64 '{remote_path}'");
-            let output = conn.exec(&cmd).await?;
-            let clean_b64 = output.replace(['\r', '\n'], "");
-
-            tx.send(
-                Event::Thinking(format!(
-                    "Decoding and saving to `{}`...",
-                    local_path.display()
-                ))
-                .into(),
-            )
-            .await?;
-            let decoded = BASE64.decode(clean_b64).map_err(|e| {
-                Error::Custom(format!(
-                    "Failed to decode base64 file data from remote: {e}"
-                ))
-            })?;
-
-            if let Some(parent) = local_path.parent() {
-                fs::create_dir_all(parent).await?;
-            }
-            fs::write(&local_path, decoded).await?;
-
-            tx.send(
-                Event::Answer(format!(
-                    "Downloaded `{remote_path}` from {host} to `{}`",
-                    local_path.display()
-                ))
-                .into(),
-            )
-            .await?;
-        }
+    let (user, hostname, port) = utils::parse_host_string(&host)?;
+    let local_path = payload.local_path.trim().to_string();
+    let remote_path = payload.remote_path.trim().to_string();
+    if local_path.is_empty() {
+        return Err(Error::Custom("Local path cannot be empty.".into()).into());
+    }
+    if remote_path.is_empty() {
+        return Err(Error::Custom("Remote path cannot be empty.".into()).into());
+    }
+    let upload = match payload.direction.as_str() {
+        "upload" => true,
+        "download" => false,
         _ => return Err(Error::Custom("Invalid direction. Use upload/download".into()).into()),
+    };
+
+    // shell words: `~/` expands on the client (local) or on the server (remote)
+    let lp = utils::remote_path_expr(&local_path);
+    let rp = utils::remote_path_expr(&remote_path);
+
+    // BatchMode: there is no terminal to type a password into, fail with a clear error instead
+    let mut ssh_opts = format!("-p {port} -o BatchMode=yes -o StrictHostKeyChecking=accept-new");
+    if let Some(id) = payload.ssh_file.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+        ssh_opts.push_str(&format!(" -i {}", utils::remote_path_expr(id)));
+    }
+    let target = shell_quote(&format!("{user}@{hostname}"));
+
+    let script = (if upload {
+        event!(Thinking(
+            "Uploading `{local_path}` to `{remote_path}` on `{host}`..."
+        ))?;
+        UPLOAD_SCRIPT
+            .replace("@DIR_CMD@", &shell_quote(&format!("mkdir -p {rp} && tar -xzf - -C {rp}")))
+            .replace(
+                "@FILE_CMD@",
+                &shell_quote(&format!(
+                    "mkdir -p \"$(dirname {rp})\" && cat > {rp}.osy-part && mv -f {rp}.osy-part {rp}"
+                )),
+            )
+    } else {
+        event!(Thinking(
+            "Downloading `{remote_path}` from `{host}` to `{local_path}`..."
+        ))?;
+        DOWNLOAD_SCRIPT
+            .replace("@TEST_CMD@", &shell_quote(&format!("test -d {rp}")))
+            .replace("@DIR_CMD@", &shell_quote(&format!("tar -czf - -C {rp} .")))
+            .replace("@FILE_CMD@", &shell_quote(&format!("cat -- {rp}")))
+    })
+    .replace("@SSHOPTS@", &ssh_opts)
+    .replace("@TARGET@", &target)
+    .replace("@LOCAL@", &lp);
+
+    let out = utils::run_client(&tx, &script, TRANSFER_TIMEOUT_SECS).await?;
+    if !out.success() {
+        let detail = if out.stderr.trim().is_empty() {
+            out.stdout.trim()
+        } else {
+            out.stderr.trim()
+        };
+        return Err(Error::Custom(format!(
+            "File transfer failed (exit status {}): {detail}",
+            out.code.map_or("unknown".to_string(), |c| c.to_string())
+        ))
+        .into());
+    }
+
+    if upload {
+        event!(Answer("Uploaded `{local_path}` to `{remote_path}` on {host}"))?;
+    } else {
+        event!(Answer("Downloaded `{remote_path}` from {host} to `{local_path}`"))?;
     }
 
     info!(
@@ -667,43 +647,122 @@ pub async fn handle_transfer(tx: Sender<Bytes>, query: ToolQuery<TransferAction>
     Ok(())
 }
 
+/// How long the client may work on a transfer (seconds).
+const TRANSFER_TIMEOUT_SECS: u64 = 3600;
+
+#[log()]
+pub async fn handle_bash(tx: Sender<Bytes>, query: ToolQuery<BashAction>) -> Result<()> {
+    let ToolQuery { payload, .. } = query;
+
+    if payload.script.trim().is_empty() {
+        return Err(Error::Custom("The script is empty.".into()).into());
+    }
+
+    let host = utils::resolve_host(payload.host.as_deref())?;
+    let limit = Duration::from_secs(payload.timeout_secs.unwrap_or(600).clamp(1, 7200));
+
+    event!(Thinking("Connecting to `{host}` via SSH..."))?;
+    let mut conn = SshConnection::connect(&host, payload.ssh_file.as_deref()).await?;
+
+    event!(Thinking("Running the script..."))?;
+    // a leading `set -e` is the script author's choice; we only guarantee a bash interpreter
+    let out = conn
+        .run_script(&payload.script, &[], &tx, Some(limit))
+        .await?;
+
+    let code = out.code.map_or("unknown".to_string(), |c| c.to_string());
+    let mut report = format!(
+        "## Script finished on `{host}` (exit code: {code})\n\n**stdout**\n```text\n{}\n```\n",
+        tail_chars(out.stdout.trim_end(), 20_000)
+    );
+    if !out.stderr.trim().is_empty() {
+        report.push_str(&format!(
+            "\n**stderr**\n```text\n{}\n```\n",
+            tail_chars(out.stderr.trim_end(), 8_000)
+        ));
+    }
+
+    event!(Answer(report))?;
+    info!("Executed a script on '{host}' (exit code: {code}).");
+    Ok(())
+}
+
+#[log()]
+pub async fn handle_setup(tx: Sender<Bytes>, query: ToolQuery<SetupAction>) -> Result<()> {
+    let ToolQuery { payload, .. } = query;
+
+    let host = utils::resolve_host(payload.host.as_deref())?;
+    let identity = payload.ssh_file.as_deref();
+
+    event!(Thinking("Connecting to `{host}` via SSH..."))?;
+    let mut conn = SshConnection::connect(&host, identity).await?;
+
+    event!(Thinking("Disabling SSH password authentication..."))?;
+    let out = conn
+        .run_script(HARDEN_SCRIPT, &[], &tx, Some(Duration::from_secs(120)))
+        .await?;
+    if !out.success() {
+        let reason = if out.stderr.trim().is_empty() {
+            out.stdout.trim()
+        } else {
+            out.stderr.trim()
+        };
+        return Err(Error::Custom(format!("SSH hardening failed: {reason}")).into());
+    }
+
+    // prove that key login still works over a brand-new connection, otherwise roll back
+    event!(Thinking(
+        "Verifying key-based login with a fresh connection..."
+    ))?;
+    if let Err(e) = SshConnection::connect(&host, identity).await {
+        event!(Thinking("Verification failed, rolling back..."))?;
+        let rollback = conn
+            .run_script(
+                HARDEN_SCRIPT,
+                &[("OSY_ACTION", "rollback".to_string())],
+                &tx,
+                Some(Duration::from_secs(120)),
+            )
+            .await;
+        return Err(Error::Custom(format!(
+            "Key login could not be verified after the change ({e}); the previous sshd configuration was restored ({}).",
+            if rollback.map(|o| o.success()).unwrap_or(false) { "rollback ok" } else { "rollback FAILED, check /etc/ssh manually" }
+        ))
+        .into());
+    }
+
+    event!(Answer(
+        "🔒 SSH on `{host}` is now key-only: password and keyboard-interactive logins are disabled, \
+             root may log in with a key only. Key login was verified with a fresh connection."
+    ))?;
+    info!("Hardened SSH on '{host}'.");
+    Ok(())
+}
+
 #[log()]
 pub async fn handle_ping(tx: Sender<Bytes>, query: ToolQuery<PingAction>) -> Result<()> {
     let ToolQuery { payload, .. } = query;
 
     let target = utils::resolve_host_target(&payload.target, &payload.ip)?;
-    let count = payload.count.unwrap_or(4);
+    let count = payload.count.unwrap_or(4).clamp(1, 100);
 
-    tx.send(
-        Event::Thinking(format!(
-            "Executing ICMP ping to `{target}` ({count} packets)..."
-        ))
-        .into(),
-    )
-    .await?;
+    event!(Thinking(
+        "Executing ICMP ping to `{target}` ({count} packets)..."
+    ))?;
 
-    let mut child = Command::new("ping")
-        .args(["-c", &count.to_string(), &target])
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .spawn()
-        .map_err(|e| Error::Custom(format!("Failed to execute ping command: {e}")))?;
+    // runs on the user's computer, so the latency is the one the user really has
+    let script = format!("ping -c {count} -- {} 2>&1", shell_quote(&target));
+    let out = utils::run_client(&tx, &script, count as u64 * 2 + 30).await?;
 
-    let stdout = child
-        .stdout
-        .take()
-        .ok_or_else(|| Error::Custom("Failed to capture stdout for ping".into()))?;
-
-    let mut reader = BufReader::new(stdout).lines();
     let mut row_count = 0;
     let mut stats = Vec::new();
     let mut raw_lines = Vec::new();
 
-    tx.send(Event::Answer(format!(
+    event!(Answer(
         "## ICMP Ping Results for `{target}`\n\n| Seq | TTL | Time | Status |\n|:---:|:---:|:----:|:------:|\n"
-    )).into()).await?;
+    ))?;
 
-    while let Ok(Some(line)) = reader.next_line().await {
+    for line in out.stdout.lines() {
         let trimmed = line.trim();
         if trimmed.contains("bytes from") {
             let seq = trimmed
@@ -723,8 +782,7 @@ pub async fn handle_ping(tx: Sender<Bytes>, query: ToolQuery<PingAction>) -> Res
                 .unwrap_or("-");
 
             row_count += 1;
-            tx.send(Event::Answer(format!("| `{seq}` | `{ttl}` | `{time} ms` | OK |\n")).into())
-                .await?;
+            event!(Answer("| `{seq}` | `{ttl}` | `{time} ms` | OK |\n"))?;
         } else if trimmed.contains("packet loss")
             || trimmed.contains("rtt")
             || trimmed.contains("round-trip")
@@ -737,7 +795,7 @@ pub async fn handle_ping(tx: Sender<Bytes>, query: ToolQuery<PingAction>) -> Res
 
     if row_count == 0 && !raw_lines.is_empty() {
         let raw_md = format!("\n```text\n{}\n```\n", raw_lines.join("\n"));
-        tx.send(Event::Answer(raw_md).into()).await?;
+        event!(Answer(raw_md))?;
     }
 
     if !stats.is_empty() {
@@ -745,7 +803,7 @@ pub async fn handle_ping(tx: Sender<Bytes>, query: ToolQuery<PingAction>) -> Res
         for stat in stats {
             stats_md.push_str(&format!("`{stat}`\n"));
         }
-        tx.send(Event::Answer(stats_md).into()).await?;
+        event!(Answer(stats_md))?;
     }
 
     info!("Executed ping to '{target}'.");
@@ -758,36 +816,27 @@ pub async fn handle_trace(tx: Sender<Bytes>, query: ToolQuery<TraceAction>) -> R
 
     let target = utils::resolve_host_target(&payload.target, &payload.ip)?;
 
-    tx.send(Event::Thinking(format!("Checking for `traceroute` availability...")).into())
-        .await?;
-    if Command::new("traceroute").arg("-V").output().await.is_err() {
+    event!(Thinking("Checking for `traceroute` availability..."))?;
+    if !utils::client_has(&tx, "traceroute").await? {
         utils::install_dependency("traceroute", &tx).await?;
     }
 
-    tx.send(Event::Thinking(format!("Tracing layer-3 network route to `{target}`...")).into())
-        .await?;
+    event!(Thinking("Tracing layer-3 network route to `{target}`..."))?;
 
-    let mut child = Command::new("traceroute")
-        .arg(&target)
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .spawn()
-        .map_err(|e| Error::Custom(format!("Failed to execute traceroute: {e}")))?;
+    let script = format!(
+        "traceroute -n -m 30 -w 2 -q 1 -- {} 2>&1",
+        shell_quote(&target)
+    );
+    let out = utils::run_client(&tx, &script, 240).await?;
 
-    let stdout = child
-        .stdout
-        .take()
-        .ok_or_else(|| Error::Custom("Failed to capture stdout for traceroute".into()))?;
-
-    let mut reader = BufReader::new(stdout).lines();
     let mut row_count = 0;
     let mut raw_lines = Vec::new();
 
-    tx.send(Event::Answer(format!(
+    event!(Answer(
         "## Traceroute for `{target}`\n\n| Hop | Node & Latency | Status |\n|:---:|:---------------|:------:|\n"
-    )).into()).await?;
+    ))?;
 
-    while let Ok(Some(line)) = reader.next_line().await {
+    for line in out.stdout.lines() {
         let trimmed = line.trim();
         if trimmed.is_empty() || trimmed.starts_with("traceroute to") {
             continue;
@@ -804,7 +853,7 @@ pub async fn handle_trace(tx: Sender<Bytes>, query: ToolQuery<TraceAction>) -> R
                     format!("| `{hop_str}` | `{details}` | OK |\n")
                 };
                 row_count += 1;
-                tx.send(Event::Answer(row).into()).await?;
+                event!(Answer(row))?;
                 continue;
             }
         }
@@ -813,7 +862,7 @@ pub async fn handle_trace(tx: Sender<Bytes>, query: ToolQuery<TraceAction>) -> R
 
     if row_count == 0 && !raw_lines.is_empty() {
         let raw_md = format!("\n```text\n{}\n```\n", raw_lines.join("\n"));
-        tx.send(Event::Answer(raw_md).into()).await?;
+        event!(Answer(raw_md))?;
     }
 
     info!("Executed traceroute to '{target}'.");
@@ -825,54 +874,32 @@ pub async fn handle_route(tx: Sender<Bytes>, query: ToolQuery<RouteAction>) -> R
     let ToolQuery { payload, .. } = query;
 
     let target = utils::resolve_host_target(&payload.target, &payload.ip)?;
-    let count = payload.count.unwrap_or(10);
+    let count = payload.count.unwrap_or(10).clamp(1, 100);
 
-    tx.send(Event::Thinking(format!("Checking for `mtr` availability...")).into())
-        .await?;
-    if Command::new("mtr").arg("--version").output().await.is_err() {
+    event!(Thinking("Checking for `mtr` availability..."))?;
+    if !utils::client_has(&tx, "mtr").await? {
         utils::install_dependency("mtr", &tx).await?;
     }
 
-    tx.send(
-        Event::Thinking(format!(
-            "Running MTR network quality analysis for `{target}` ({count} cycles)..."
-        ))
-        .into(),
-    )
-    .await?;
+    event!(Thinking(
+        "Running MTR network quality analysis for `{target}` ({count} cycles)..."
+    ))?;
 
-    let mut mtr_cmd = Command::new("mtr");
+    // macOS `mtr` has no `-w` / `-z`
+    let script = format!(
+        "case \"$(uname -s)\" in Darwin) flags=-rc;; *) flags=-rwzc;; esac\nmtr $flags {count} {} 2>&1",
+        shell_quote(&target)
+    );
+    let out = utils::run_client(&tx, &script, count as u64 * 2 + 60).await?;
 
-    #[cfg(target_os = "linux")]
-    {
-        mtr_cmd.args(["-rwzc", &count.to_string(), &target]);
-    }
-
-    #[cfg(target_os = "macos")]
-    {
-        mtr_cmd.args(["-rc", &count.to_string(), &target]);
-    }
-
-    let mut child = mtr_cmd
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .spawn()
-        .map_err(|e| Error::Custom(format!("Failed to execute mtr: {e}")))?;
-
-    let stdout = child
-        .stdout
-        .take()
-        .ok_or_else(|| Error::Custom("Failed to capture stdout for mtr".into()))?;
-
-    let mut reader = BufReader::new(stdout).lines();
     let mut row_count = 0;
     let mut raw_lines = Vec::new();
 
-    tx.send(Event::Answer(format!(
+    event!(Answer(
         "## MTR Route Analysis for `{target}`\n\n| Host / Hop | Loss% | Sent | Last | Avg | Best | Worst | StDev |\n|:-----------|:-----:|:----:|:----:|:---:|:----:|:-----:|:-----:|\n"
-    )).into()).await?;
+    ))?;
 
-    while let Ok(Some(line)) = reader.next_line().await {
+    for line in out.stdout.lines() {
         let trimmed = line.trim();
         if trimmed.contains("HOST:") || trimmed.starts_with("Start:") {
             continue;
@@ -881,10 +908,8 @@ pub async fn handle_route(tx: Sender<Bytes>, query: ToolQuery<RouteAction>) -> R
         if trimmed.contains("|--") || trimmed.contains("|  ") {
             let parts: Vec<&str> = trimmed.split_whitespace().collect();
             if parts.len() >= 8 {
-                let host_name = parts[0..parts.len() - 7]
-                    .join(" ")
-                    .replace("|--", "")
-                    .replace("|", "")
+                let hop = parts[0].replace("|--", "").replace('|', "");
+                let host_name = format!("{hop} {}", parts[1..parts.len() - 7].join(" "))
                     .trim()
                     .to_string();
                 let loss = parts[parts.len() - 7];
@@ -899,7 +924,7 @@ pub async fn handle_route(tx: Sender<Bytes>, query: ToolQuery<RouteAction>) -> R
                     "| `{host_name}` | `{loss}` | `{snt}` | `{last}` | `{avg}` | `{best}` | `{wrst}` | `{stdev}` |\n"
                 );
                 row_count += 1;
-                tx.send(Event::Answer(row).into()).await?;
+                event!(Answer(row))?;
                 continue;
             }
         }
@@ -910,7 +935,7 @@ pub async fn handle_route(tx: Sender<Bytes>, query: ToolQuery<RouteAction>) -> R
 
     if row_count == 0 && !raw_lines.is_empty() {
         let raw_md = format!("\n```text\n{}\n```\n", raw_lines.join("\n"));
-        tx.send(Event::Answer(raw_md).into()).await?;
+        event!(Answer(raw_md))?;
     }
 
     info!("Executed MTR route analysis to '{target}'.");
