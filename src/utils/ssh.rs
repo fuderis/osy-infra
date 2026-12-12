@@ -1,72 +1,23 @@
+//! SSH to the VPS, run on the USER's machine.
+//!
+//! The agent does not open SSH connections itself (that would need the user's private key and
+//! `known_hosts` on the agent's side, and the agent is isolated). Every SSH call is a shell script
+//! that runs the client's own `ssh` binary, sent with `Dialog::silent_script` (see
+//! `utils::client`). Key lookup (`~/.ssh/id_*`, ssh-agent) and host key pinning (`known_hosts`,
+//! trust on first use) are done by OpenSSH on the client.
+//!
+//! The scripts never need root on the client, so they do not start with `sudo`.
+
 use crate::prelude::*;
+use crate::utils::{LONG, run_client};
 
-use russh::{
-    ChannelMsg,
-    client::{self, Config, Handler},
-    keys::{PrivateKeyWithHashAlg, PublicKeyOrCertificate},
-};
-use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
+/// Options of every `ssh` call: key login only (a password prompt would hang the silent script),
+/// trust on first use and then pin via `known_hosts`, keepalives, no banner noise.
+const SSH_OPTS: &str = "-o BatchMode=yes -o StrictHostKeyChecking=accept-new -o LogLevel=ERROR \
+-o ConnectTimeout=15 -o ServerAliveInterval=15 -o ServerAliveCountMax=4";
 
-/// Host key verification: trust on first use, then pin via `~/.ssh/known_hosts`.
-pub struct SshClientHandler {
-    host: String,
-    port: u16,
-    known_hosts: PathBuf,
-}
-
-impl Handler for SshClientHandler {
-    type Error = russh::Error;
-
-    async fn check_server_key(
-        &mut self,
-        server_public_key: &PublicKeyOrCertificate,
-    ) -> StdResult<bool, Self::Error> {
-        let key = match server_public_key {
-            PublicKeyOrCertificate::PublicKey { key, .. } => key,
-            _ => {
-                warn!("Host `{}` presented an SSH certificate, which is not supported.", self.host);
-                return Ok(false);
-            }
-        };
-
-        match russh::keys::known_hosts::check_known_hosts_path(
-            &self.host,
-            self.port,
-            key,
-            &self.known_hosts,
-        ) {
-            // known and matching
-            Ok(true) => Ok(true),
-            // first contact: remember the key
-            Ok(false) => {
-                if let Some(dir) = self.known_hosts.parent() {
-                    let _ = std::fs::create_dir_all(dir);
-                }
-                match russh::keys::known_hosts::learn_known_hosts_path(
-                    &self.host,
-                    self.port,
-                    key,
-                    &self.known_hosts,
-                ) {
-                    Ok(()) => info!("Learned the SSH host key of `{}:{}`.", self.host, self.port),
-                    Err(e) => warn!("Could not save the host key to known_hosts: {e}"),
-                }
-                Ok(true)
-            }
-            // key changed (or the file is unreadable): refuse, it may be a MITM
-            Err(e) => {
-                error!(
-                    "Host key verification failed for `{}:{}`: {e}. \
-                     If the server was reinstalled, remove its line from {}.",
-                    self.host,
-                    self.port,
-                    self.known_hosts.display()
-                );
-                Ok(false)
-            }
-        }
-    }
-}
+/// Exit status of the client script when the `ssh` binary is missing.
+const NO_SSH_CLIENT: u32 = 250;
 
 /// Result of a remote command.
 #[derive(Debug, Default, Clone)]
@@ -97,82 +48,58 @@ impl ExecOutput {
     }
 }
 
+/// A verified way to reach one VPS over SSH (not a live connection: every command is its own
+/// `ssh` call on the client).
 pub struct SshConnection {
-    pub session: client::Handle<SshClientHandler>,
+    tx: Sender<Bytes>,
     user: String,
     host: String,
+    port: u16,
+    /// Private key given by the caller (None = whatever OpenSSH picks: ssh-agent, `~/.ssh/id_*`).
+    identity: Option<String>,
 }
 
 impl SshConnection {
-    pub async fn connect(host_str: &str, identity_file: Option<&str>) -> Result<Self> {
+    /// Checks that the VPS can be reached and the key is accepted, with a readable error if not.
+    pub async fn connect(tx: &Sender<Bytes>, host_str: &str, identity_file: Option<&str>) -> Result<Self> {
         let (user, host, port) = parse_host_string(host_str)?;
-        let key_path = resolve_identity_file(identity_file)?;
+        validate_ssh_user(&user)?;
+        validate_target(&host)?;
+        let identity = identity_file
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_string);
 
-        if !key_path.exists() {
-            return Err(Error::Custom(format!(
-                "SSH private key `{}` does not exist. Pass `ssh_file` or create one with `user.generate_ssh_key`.",
-                key_path.display()
-            ))
-            .into());
-        }
-
-        // optional passphrase for encrypted keys
-        let passphrase = std::env::var("OSY_SSH_PASSPHRASE").ok();
-        let key_pair = russh::keys::load_secret_key(&key_path, passphrase.as_deref()).map_err(|e| {
-            Error::Custom(format!(
-                "Failed to load SSH private key from {} (encrypted keys need the OSY_SSH_PASSPHRASE env variable): {e}",
-                key_path.display()
-            ))
-        })?;
-
-        // keepalives instead of a hard inactivity timeout: long-running commands and
-        // idle tunnels must not be dropped after 30 seconds of silence.
-        let config = Arc::new(Config {
-            inactivity_timeout: None,
-            keepalive_interval: Some(Duration::from_secs(15)),
-            keepalive_max: 4,
-            ..Default::default()
-        });
-
-        let handler = SshClientHandler {
-            host: clean_host_target(&host),
+        let conn = Self {
+            tx: tx.clone(),
+            user,
+            host,
             port,
-            known_hosts: known_hosts_path(),
+            identity,
         };
 
-        let mut session = tokio::time::timeout(
-            Duration::from_secs(15),
-            client::connect(config, (host.clone(), port), handler),
-        )
-        .await
-        .map_err(|_| Error::Custom(format!("SSH connection to {host}:{port} timed out")))?
-        .map_err(|e| {
-            Error::Custom(format!(
-                "SSH connection to {host}:{port} failed: {e} (a changed host key is refused, see known_hosts)"
-            ))
-        })?;
-
-        // RSA keys need rsa-sha2-*; SHA-1 `ssh-rsa` is rejected by modern servers.
-        let hash_alg = session
-            .best_supported_rsa_hash()
-            .await
-            .map_err(|e| Error::Custom(format!("SSH negotiation failed: {e}")))?
-            .flatten();
-        let key_with_alg = PrivateKeyWithHashAlg::new(Arc::new(key_pair), hash_alg);
-        let auth_res = session
-            .authenticate_publickey(user.clone(), key_with_alg)
-            .await
-            .map_err(|e| Error::Custom(format!("SSH authentication error: {e}")))?;
-
-        if !auth_res.success() {
+        let out = conn.run_raw("echo OSY_SSH_OK", None, 60).await?;
+        if out.code == Some(NO_SSH_CLIENT) {
+            return Err(Error::Custom(
+                "The OpenSSH client (`ssh`) is not installed on your computer.".into(),
+            )
+            .into());
+        }
+        if !out.success() || !out.stdout.contains("OSY_SSH_OK") {
+            let detail = out.stderr.trim();
             return Err(Error::Custom(format!(
-                "SSH key `{}` was rejected by {user}@{host}:{port}",
-                key_path.display()
+                "SSH connection to {}@{}:{} failed: {}\n\
+                 Only key login works: pass `ssh_file`, or create a key with `user.generate_ssh_key`. \
+                 A changed host key is refused (if the server was reinstalled, remove its line from \
+                 ~/.ssh/known_hosts). Encrypted keys must be loaded into ssh-agent.",
+                conn.user,
+                conn.host,
+                conn.port,
+                if detail.is_empty() { "no details" } else { detail }
             ))
             .into());
         }
-
-        Ok(Self { session, user, host })
+        Ok(conn)
     }
 
     /// Login user of this connection.
@@ -190,129 +117,97 @@ impl SshConnection {
         if self.user == "root" { "" } else { "sudo -n " }
     }
 
+    /// The `ssh` command line for this VPS (to run on the client), up to and including the
+    /// destination: append the remote command, or use it as is with `-N`-style `extra` options
+    /// such as `-D 127.0.0.1:1080`.
+    pub fn ssh_command(&self, extra: &str) -> String {
+        let mut cmd = format!("ssh {SSH_OPTS} -p {}", self.port);
+        if let Some(key) = &self.identity {
+            cmd.push_str(&format!(" -o IdentitiesOnly=yes -i {}", remote_path_expr(key)));
+        }
+        if !extra.trim().is_empty() {
+            cmd.push(' ');
+            cmd.push_str(extra.trim());
+        }
+        cmd.push_str(&format!(
+            " -- {}",
+            shell_quote(&format!("{}@{}", self.user, self.host))
+        ));
+        cmd
+    }
+
+    /// Client script that runs `command` on the VPS. `stdin` becomes the remote stdin.
+    fn client_script(&self, command: &str, stdin: Option<&[u8]>) -> String {
+        let call = format!("{} {}", self.ssh_command(""), shell_quote(command));
+        let call = match stdin {
+            None => format!("{call} </dev/null"),
+            Some(input) => {
+                let body = String::from_utf8_lossy(input);
+                let body = body.trim_end_matches('\n');
+                // a delimiter that does not occur in the data
+                let mut delim = String::from("OSY_STDIN_EOF");
+                while body.lines().any(|l| l == delim) {
+                    delim.push('X');
+                }
+                format!("{call} <<'{delim}'\n{body}\n{delim}")
+            }
+        };
+        format!(
+            "command -v ssh >/dev/null 2>&1 || {{ echo 'ssh is not installed' >&2; exit {NO_SSH_CLIENT}; }}\n{call}"
+        )
+    }
+
+    /// Runs `command` on the VPS through the client; a non-zero exit status is not an error.
+    async fn run_raw(&self, command: &str, stdin: Option<&[u8]>, timeout_secs: u64) -> Result<ExecOutput> {
+        run_client(&self.tx, &self.client_script(command, stdin), timeout_secs).await
+    }
+
     /// Low-level runner.
     ///
-    /// * `stdin` is streamed to the command, then EOF is sent.
-    /// * `sink` receives raw stdout (for binary downloads); otherwise stdout is collected.
-    /// * `tx` makes output lines appear live as `Thinking` events.
+    /// * `stdin` is fed to the command.
+    /// * `tx` shows the output lines as `Thinking` events once the command has finished (the
+    ///   client reports a script's output only when it ends).
     pub async fn run(
         &mut self,
         command: &str,
-        stdin: Option<&mut (dyn AsyncRead + Unpin + Send)>,
-        mut sink: Option<&mut (dyn AsyncWrite + Unpin + Send)>,
+        stdin: Option<&[u8]>,
         tx: Option<&Sender<Bytes>>,
+        timeout_secs: u64,
     ) -> Result<ExecOutput> {
-        let mut channel = self
-            .session
-            .channel_open_session()
-            .await
-            .map_err(|e| Error::Custom(format!("Failed to open SSH channel: {e}")))?;
-
-        channel
-            .exec(true, command)
-            .await
-            .map_err(|e| Error::Custom(format!("Failed to exec command over SSH: {e}")))?;
-
-        if let Some(reader) = stdin {
-            let mut buf = vec![0u8; 32 * 1024];
-            loop {
-                let n = reader
-                    .read(&mut buf)
-                    .await
-                    .map_err(|e| Error::Custom(format!("Failed to read the upload source: {e}")))?;
-                if n == 0 {
-                    break;
-                }
-                // the remote side may have exited early; its stderr explains why
-                if channel.data(&buf[..n]).await.is_err() {
-                    break;
-                }
-            }
-            let _ = channel.eof().await;
+        let out = self.run_raw(command, stdin, timeout_secs).await?;
+        if let Some(tx) = tx {
+            emit_lines(tx, &out.stdout).await?;
+            emit_lines(tx, &out.stderr).await?;
         }
-
-        let mut out = ExecOutput::default();
-        let mut out_line = String::new();
-        let mut err_line = String::new();
-
-        while let Some(msg) = channel.wait().await {
-            match msg {
-                ChannelMsg::Data { data } => {
-                    if let Some(w) = sink.as_mut() {
-                        w.write_all(&data)
-                            .await
-                            .map_err(|e| Error::Custom(format!("Failed to write downloaded data: {e}")))?;
-                    } else {
-                        let s = String::from_utf8_lossy(&data);
-                        out.stdout.push_str(&s);
-                        emit_lines(tx, &mut out_line, &s).await?;
-                    }
-                }
-                ChannelMsg::ExtendedData { data, ext: 1 } => {
-                    let s = String::from_utf8_lossy(&data);
-                    out.stderr.push_str(&s);
-                    emit_lines(tx, &mut err_line, &s).await?;
-                }
-                ChannelMsg::ExitStatus { exit_status } => out.code = Some(exit_status),
-                // killed by a signal (OOM killer, `kill`...): no exit status is ever sent, so
-                // without this the caller would see an empty result and no explanation
-                ChannelMsg::ExitSignal {
-                    signal_name,
-                    error_message,
-                    ..
-                } => {
-                    let note = format!(
-                        "remote process was killed by signal {signal_name:?}{}",
-                        if error_message.trim().is_empty() {
-                            String::new()
-                        } else {
-                            format!(": {}", error_message.trim())
-                        }
-                    );
-                    out.stderr.push_str(&format!("{note}\n"));
-                    if out.code.is_none() {
-                        out.code = Some(255);
-                    }
-                }
-                _ => {}
-            }
-        }
-
-        if let Some(w) = sink.as_mut() {
-            let _ = w.flush().await;
-        }
-        emit_lines(tx, &mut out_line, "\n").await?;
-        emit_lines(tx, &mut err_line, "\n").await?;
-
         Ok(out)
     }
 
     /// Runs a command, returns stdout, fails on a non-zero exit status.
     pub async fn exec(&mut self, command: &str) -> Result<String> {
-        Ok(self.run(command, None, None, None).await?.check()?.stdout)
+        Ok(self.run(command, None, None, LONG).await?.check()?.stdout)
     }
 
     /// Runs a command and returns its result without failing on non-zero exit codes.
     pub async fn exec_raw(&mut self, command: &str) -> Result<ExecOutput> {
-        self.run(command, None, None, None).await
+        self.run(command, None, None, LONG).await
     }
 
-    /// Runs a command with live progress, fails on a non-zero exit status.
+    /// Runs a command and shows its output, fails on a non-zero exit status.
     pub async fn exec_stream(&mut self, command: &str, tx: &Sender<Bytes>) -> Result<ExecOutput> {
-        self.run(command, None, None, Some(tx)).await?.check()
+        self.run(command, None, Some(tx), LONG).await?.check()
     }
 
     /// Feeds `input` to the stdin of `command`.
     pub async fn exec_with_input(&mut self, command: &str, input: &[u8]) -> Result<ExecOutput> {
-        let mut reader: &[u8] = input;
-        self.run(command, Some(&mut reader), None, None).await
+        self.run(command, Some(input), None, LONG).await
     }
 
-    /// Uploads `script` to a temp file on the server and runs it with `bash`.
+    /// Runs `script` with `bash` on the VPS (as root: directly or via `sudo -n`).
     ///
-    /// A temp file (instead of `bash -s`) keeps stdin free, so tools inside the script
-    /// can't swallow the rest of the script. `env` is a list of `(NAME, value)` pairs.
-    /// Output is streamed live; the exit status is returned, not turned into an error.
+    /// The script goes to a temp file first (instead of `bash -s`), which keeps stdin free, so
+    /// tools inside the script can't swallow the rest of the script. `env` is a list of
+    /// `(NAME, value)` pairs. The output is shown with the result; the exit status is returned,
+    /// not turned into an error.
     pub async fn run_script(
         &mut self,
         script: &str,
@@ -320,53 +215,25 @@ impl SshConnection {
         tx: &Sender<Bytes>,
         timeout: Option<Duration>,
     ) -> Result<ExecOutput> {
-        let path = self
-            .exec_with_input(r#"f=$(mktemp /tmp/osy.XXXXXX) && cat > "$f" && echo "$f""#, script.as_bytes())
-            .await?
-            .check()?
-            .stdout
-            .trim()
-            .to_string();
-        if !path.starts_with("/tmp/osy.") {
-            return Err(Error::Custom(format!("Unexpected temp file path `{path}`")).into());
-        }
-
         let mut env_str = String::new();
         for (k, v) in env {
             env_str.push_str(&format!("{k}={} ", shell_quote(v)));
         }
         let sudo = self.sudo();
-        let cmd = format!(
-            "{sudo}env {env_str}bash {path}; rc=$?; {sudo}rm -f {path}; exit $rc",
-            path = shell_quote(&path)
+        let command = format!(
+            r#"f=$(mktemp /tmp/osy.XXXXXX) && cat > "$f" && {sudo}env {env_str}bash "$f"; rc=$?; {sudo}rm -f "$f"; exit $rc"#
         );
-
-        let fut = self.run(&cmd, None, None, Some(tx));
-        let result = match timeout {
-            Some(limit) => tokio::time::timeout(limit, fut)
-                .await
-                .map_err(|_| Error::Custom(format!("Script timed out after {}s", limit.as_secs())))?,
-            None => fut.await,
-        };
-
-        // best-effort cleanup if the script was interrupted
-        if result.is_err() {
-            let _ = self.exec_raw(&format!("rm -f {}", shell_quote(&path))).await;
-        }
-        result
+        let secs = timeout.map_or(LONG, |t| t.as_secs().max(1));
+        self.run(&command, Some(script.as_bytes()), Some(tx), secs).await
     }
 }
 
-async fn emit_lines(tx: Option<&Sender<Bytes>>, pending: &mut String, chunk: &str) -> Result<()> {
-    let Some(tx) = tx else {
-        return Ok(());
-    };
-    pending.push_str(chunk);
-    while let Some(pos) = pending.find('\n') {
-        let line: String = pending.drain(..=pos).collect();
-        let line = line.trim_end().to_string();
+/// Shows every non-empty line as a `Thinking` event.
+async fn emit_lines(tx: &Sender<Bytes>, text: &str) -> Result<()> {
+    for line in text.lines() {
+        let line = line.trim_end();
         if !line.is_empty() {
-            tx.send(Event::Thinking(line).into()).await?;
+            tx.send(Event::Thinking(line.to_string()).into()).await?;
         }
     }
     Ok(())
@@ -404,6 +271,20 @@ pub fn validate_username(name: &str) -> Result<()> {
             "Invalid user name `{name}` (use lowercase letters, digits, `_` and `-`, up to 32 chars)."
         ))
         .into());
+    }
+    Ok(())
+}
+
+/// Login name for `ssh`: no option injection (`-o...`), no shell or whitespace characters.
+pub fn validate_ssh_user(name: &str) -> Result<()> {
+    let ok = !name.is_empty()
+        && name.len() <= 64
+        && !name.starts_with('-')
+        && name
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '_' | '-'));
+    if !ok {
+        return Err(Error::Custom(format!("Invalid SSH user name `{name}`.")).into());
     }
     Ok(())
 }
@@ -476,47 +357,6 @@ pub fn parse_host_string(raw: &str) -> Result<(String, String, u16)> {
     Ok((user, host, port))
 }
 
-fn home_dir() -> Result<PathBuf> {
-    std::env::var("HOME")
-        .or_else(|_| std::env::var("USERPROFILE"))
-        .map(PathBuf::from)
-        .map_err(|_| Error::Custom("Could not resolve home directory".into()).into())
-}
-
-fn known_hosts_path() -> PathBuf {
-    home_dir()
-        .unwrap_or_else(|_| PathBuf::from("."))
-        .join(".ssh")
-        .join("known_hosts")
-}
-
-pub fn resolve_identity_file(override_path: Option<&str>) -> Result<PathBuf> {
-    if let Some(p) = override_path {
-        let trimmed = p.trim();
-        if !trimmed.is_empty() {
-            return Ok(expand_home(trimmed));
-        }
-    }
-
-    let ssh_dir = home_dir()?.join(".ssh");
-    for name in ["id_ed25519", "id_ecdsa", "id_rsa"] {
-        let candidate = ssh_dir.join(name);
-        if candidate.exists() {
-            return Ok(candidate);
-        }
-    }
-    Ok(ssh_dir.join("id_ed25519"))
-}
-
-pub fn expand_home(path: &str) -> PathBuf {
-    if path == "~" || path.starts_with("~/") {
-        if let Ok(home) = home_dir() {
-            return home.join(path.trim_start_matches('~').trim_start_matches('/'));
-        }
-    }
-    PathBuf::from(path)
-}
-
 pub fn resolve_host(override_host: Option<&str>) -> Result<String> {
     if let Some(h) = override_host {
         let trimmed = h.trim();
@@ -584,4 +424,53 @@ chmod 600 "$d/.ssh/authorized_keys""#,
         .await?
         .check()?;
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn conn(identity: Option<&str>) -> SshConnection {
+        let (tx, _rx) = tokio::sync::mpsc::channel(1);
+        SshConnection {
+            tx,
+            user: "root".into(),
+            host: "203.0.113.7".into(),
+            port: 2222,
+            identity: identity.map(str::to_string),
+        }
+    }
+
+    #[test]
+    fn ssh_command_is_key_only_and_quoted() {
+        let c = conn(None).ssh_command("");
+        assert!(c.starts_with("ssh -o BatchMode=yes -o StrictHostKeyChecking=accept-new"), "{c}");
+        assert!(c.ends_with("-p 2222 -- 'root@203.0.113.7'"), "{c}");
+
+        let c = conn(Some("~/.ssh/my key")).ssh_command("-N -D 127.0.0.1:1080");
+        assert!(c.contains(r#"-o IdentitiesOnly=yes -i "$HOME"/'.ssh/my key' -N -D 127.0.0.1:1080 -- "#), "{c}");
+    }
+
+    #[test]
+    fn remote_command_is_one_quoted_argument() {
+        let script = conn(None).client_script("echo 'hi'; id", None);
+        assert!(script.contains(r#"'echo '\''hi'\''; id' </dev/null"#), "{script}");
+        assert!(script.starts_with("command -v ssh"), "{script}");
+    }
+
+    #[test]
+    fn stdin_goes_through_a_safe_heredoc() {
+        let script = conn(None).client_script("cat", Some(b"line1\nOSY_STDIN_EOF\nline3\n"));
+        assert!(script.contains("<<'OSY_STDIN_EOFX'\nline1\nOSY_STDIN_EOF\nline3\nOSY_STDIN_EOFX"), "{script}");
+    }
+
+    #[test]
+    fn destination_is_validated() {
+        assert!(validate_ssh_user("deploy.user-1").is_ok());
+        assert!(validate_ssh_user("-oProxyCommand=x").is_err());
+        assert!(validate_ssh_user("a b").is_err());
+        assert!(validate_target("-oProxyCommand=x").is_err());
+        let (u, h, p) = parse_host_string("ubuntu@[2001:db8::1]:2200").unwrap();
+        assert_eq!((u.as_str(), h.as_str(), p), ("ubuntu", "2001:db8::1", 2200));
+    }
 }

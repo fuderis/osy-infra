@@ -3,9 +3,6 @@ use crate::{
     utils::{self, SshConnection, shell_quote},
 };
 
-use russh_keys::ssh_key::rand_core::OsRng;
-use tokio::fs;
-
 const SYSINFO_SCRIPT: &str = include_str!("../../scripts/sysinfo.sh");
 const HARDEN_SCRIPT: &str = include_str!("../../scripts/ssh_harden.sh");
 
@@ -212,7 +209,7 @@ pub async fn handle_info(tx: Sender<Bytes>, query: ToolQuery<InfoAction>) -> Res
     let host = utils::resolve_host(payload.host.as_deref())?;
 
     event!(Thinking("Connecting to `{host}` via SSH..."))?;
-    let mut conn = SshConnection::connect(&host, payload.ssh_file.as_deref()).await?;
+    let mut conn = SshConnection::connect(&tx, &host, payload.ssh_file.as_deref()).await?;
 
     event!(Thinking("Collecting diagnostics..."))?;
     let raw = conn
@@ -262,22 +259,6 @@ pub async fn handle_info(tx: Sender<Bytes>, query: ToolQuery<InfoAction>) -> Res
     Ok(())
 }
 
-/// Creates the private key file readable by its owner only.
-#[cfg(unix)]
-fn create_private_file(path: &Path) -> std::io::Result<std::fs::File> {
-    use std::os::unix::fs::OpenOptionsExt;
-    std::fs::OpenOptions::new()
-        .write(true)
-        .create_new(true)
-        .mode(0o600)
-        .open(path)
-}
-
-#[cfg(not(unix))]
-fn create_private_file(path: &Path) -> std::io::Result<std::fs::File> {
-    std::fs::File::create(path)
-}
-
 fn required<'a>(value: &'a Option<String>, name: &str) -> Result<&'a str> {
     match value.as_deref().map(str::trim) {
         Some(v) if !v.is_empty() => Ok(v),
@@ -300,7 +281,7 @@ pub async fn handle_user(tx: Sender<Bytes>, query: ToolQuery<UserAction>) -> Res
     event!(Thinking(
         "Connecting to `{host}` via SSH for user management..."
     ))?;
-    let mut conn = SshConnection::connect(&host, identity).await?;
+    let mut conn = SshConnection::connect(&tx, &host, identity).await?;
 
     match payload.action.as_str() {
         "list" => {
@@ -390,42 +371,35 @@ userdel -r -f "$u""#,
         "add_ssh_key_from_file" => {
             let user = required(&payload.username, "username")?;
             let raw_path = required(&payload.key_path, "key_path")?;
-            let path = utils::expand_home(raw_path);
 
-            event!(Thinking("Reading public key from `{}`...", path.display()))?;
-            let pubkey = fs::read_to_string(&path).await.map_err(|e| {
-                Error::Custom(format!(
-                    "Failed to read public key file `{}` (it must be the .pub file): {e}",
-                    path.display()
+            // the file is on the user's computer: it is read by a client script, not by the agent
+            event!(Thinking("Reading public key from `{raw_path}`..."))?;
+            let out = utils::run_client(
+                &tx,
+                &format!("cat -- {}", utils::remote_path_expr(raw_path)),
+                utils::QUICK,
+            )
+            .await?;
+            if !out.success() {
+                return Err(Error::Custom(format!(
+                    "Failed to read public key file `{raw_path}` (it must be the .pub file): {}",
+                    out.stderr.trim()
                 ))
-            })?;
+                .into());
+            }
+            let pubkey = out.stdout;
 
             event!(Thinking(
-                "Uploading SSH key from `{}` for user `{user}` on `{host}`...",
-                path.display()
+                "Uploading SSH key from `{raw_path}` for user `{user}` on `{host}`..."
             ))?;
             utils::upload_pubkey_to_vps(&mut conn, user, &pubkey).await?;
             event!(Answer(
-                "SSH key from `{}` uploaded for user `{user}`.",
-                path.display()
+                "SSH key from `{raw_path}` uploaded for user `{user}`."
             ))?;
         }
 
         "generate_ssh_key" => {
             let user = required(&payload.username, "username")?;
-
-            event!(Thinking("Generating ED25519 keypair via russh..."))?;
-            let private_key =
-                russh_keys::PrivateKey::random(&mut OsRng, russh_keys::Algorithm::Ed25519)
-                    .map_err(|e| {
-                        Error::Custom(format!("Failed to generate ED25519 keypair: {e}"))
-                    })?;
-
-            let home = std::env::var("HOME")
-                .or_else(|_| std::env::var("USERPROFILE"))
-                .unwrap_or_else(|_| ".".into());
-            let ssh_dir = PathBuf::from(home).join(".ssh");
-            fs::create_dir_all(&ssh_dir).await?;
 
             // file-system friendly name: no `@`, `:` or brackets from the host string
             let safe_host: String = conn
@@ -440,22 +414,40 @@ userdel -r -f "$u""#,
                 })
                 .collect();
             let key_name = format!("osy_{user}_{safe_host}_{}", Utc::now().timestamp());
-            let priv_key_path = ssh_dir.join(&key_name);
-            let pub_key_path = ssh_dir.join(format!("{key_name}.pub"));
+            let comment = shell_quote(&format!("{user}@{safe_host}"));
 
-            event!(Thinking("Saving keypair to `{}`...", ssh_dir.display()))?;
-            // 0600: a world-readable private key is both insecure and refused by OpenSSH
-            let mut priv_file = create_private_file(&priv_key_path)
-                .map_err(|e| Error::Custom(format!("Failed to create private key file: {e}")))?;
-            russh_keys::encode_pkcs8_pem(&private_key, &mut priv_file)
-                .map_err(|e| Error::Custom(format!("Failed to write private key to file: {e}")))?;
-
-            let public_key = private_key.public_key();
-            let pubkey_str = public_key
-                .to_openssh()
-                .map_err(|e| Error::Custom(format!("Failed to format public key: {e}")))?;
-
-            fs::write(&pub_key_path, format!("{pubkey_str} {user}@{safe_host}\n")).await?;
+            // The key is generated on the user's computer by a client script: the private key
+            // never leaves it. ssh-keygen creates it with mode 0600.
+            event!(Thinking("Generating an ED25519 keypair in `~/.ssh` on your computer..."))?;
+            let script = format!(
+                r#"set -e
+command -v ssh-keygen >/dev/null 2>&1 || {{ echo "ssh-keygen is not installed" >&2; exit 3; }}
+d="$HOME/.ssh"
+mkdir -p "$d"; chmod 700 "$d"
+f="$d/{key_name}"
+ssh-keygen -q -t ed25519 -N '' -C {comment} -f "$f"
+echo "OSY_PRIV=$f"
+echo "OSY_PUB=$(cat "$f.pub")""#
+            );
+            let out = utils::run_client(&tx, &script, utils::QUICK).await?;
+            if !out.success() {
+                return Err(Error::Custom(format!(
+                    "Failed to generate the keypair: {}",
+                    out.stderr.trim()
+                ))
+                .into());
+            }
+            let field = |name: &str| {
+                out.stdout
+                    .lines()
+                    .find_map(|l| l.trim().strip_prefix(name))
+                    .map(|v| v.trim().to_string())
+                    .filter(|v| !v.is_empty())
+            };
+            let (Some(priv_key_path), Some(pubkey_str)) = (field("OSY_PRIV="), field("OSY_PUB="))
+            else {
+                return Err(Error::Custom("ssh-keygen finished without a key.".into()).into());
+            };
 
             event!(Thinking(
                 "Authorizing public key for user `{user}` on `{host}`..."
@@ -463,13 +455,10 @@ userdel -r -f "$u""#,
             utils::upload_pubkey_to_vps(&mut conn, user, &pubkey_str).await?;
 
             event!(Answer(
-                "Generated ED25519 keypair via russh:\n\
-                     - Private key: {}\n\
-                     - Public key: {}\n\
-                     Authorized for user `{user}` on `{host}`. Use it with `ssh_file: {}`.",
-                priv_key_path.display(),
-                pub_key_path.display(),
-                priv_key_path.display()
+                "Generated an ED25519 keypair on your computer:\n\
+                     - Private key: {priv_key_path}\n\
+                     - Public key: {priv_key_path}.pub\n\
+                     Authorized for user `{user}` on `{host}`. Use it with `ssh_file: {priv_key_path}`."
             ))?;
         }
 
@@ -662,7 +651,7 @@ pub async fn handle_bash(tx: Sender<Bytes>, query: ToolQuery<BashAction>) -> Res
     let limit = Duration::from_secs(payload.timeout_secs.unwrap_or(600).clamp(1, 7200));
 
     event!(Thinking("Connecting to `{host}` via SSH..."))?;
-    let mut conn = SshConnection::connect(&host, payload.ssh_file.as_deref()).await?;
+    let mut conn = SshConnection::connect(&tx, &host, payload.ssh_file.as_deref()).await?;
 
     event!(Thinking("Running the script..."))?;
     // a leading `set -e` is the script author's choice; we only guarantee a bash interpreter
@@ -695,7 +684,7 @@ pub async fn handle_setup(tx: Sender<Bytes>, query: ToolQuery<SetupAction>) -> R
     let identity = payload.ssh_file.as_deref();
 
     event!(Thinking("Connecting to `{host}` via SSH..."))?;
-    let mut conn = SshConnection::connect(&host, identity).await?;
+    let mut conn = SshConnection::connect(&tx, &host, identity).await?;
 
     event!(Thinking("Disabling SSH password authentication..."))?;
     let out = conn
@@ -714,7 +703,7 @@ pub async fn handle_setup(tx: Sender<Bytes>, query: ToolQuery<SetupAction>) -> R
     event!(Thinking(
         "Verifying key-based login with a fresh connection..."
     ))?;
-    if let Err(e) = SshConnection::connect(&host, identity).await {
+    if let Err(e) = SshConnection::connect(&tx, &host, identity).await {
         event!(Thinking("Verification failed, rolling back..."))?;
         let rollback = conn
             .run_script(

@@ -38,6 +38,7 @@ async fn main() -> Result<()> {
 
     // init settings && logger
     Config::init(path!("$config$/config.toml")).await?;
+    Proxy::init(path!("$config$/proxy.toml")).await?;
     Logger::init(path!("$state$/logs"), 1000).await?;
 
     // handle arguments

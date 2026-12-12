@@ -1,10 +1,12 @@
 #!/usr/bin/env bash
-# Osy Infra: idempotent Xray (VLESS + REALITY + XTLS-Vision) installer for a VPS.
+# Osy Infra: idempotent Xray (VLESS + REALITY + XTLS-Vision over raw TCP, or XHTTP) installer for a VPS.
 # Needs no domain and no certificate. Must run as root.
 #
 # Environment:
 #   XRAY_ACTION   install | rotate | status | probe | show | restart | logs | uninstall   (default: install)
 #   XRAY_PORT     listen port (default: 443, or the port from a previous install)
+#   XRAY_TRANSPORT tcp | xhttp (default: tcp, or the one from a previous install). tcp is the
+#                 fastest; xhttp is slower, but long raw TCP sessions are not banned with it.
 #   XRAY_SNI      REALITY camouflage host (default: auto-picked from a vetted list)
 #   XRAY_VERSION  pin an Xray release, e.g. v26.6.27 (default: latest)
 #
@@ -181,7 +183,12 @@ install_xray() {
   command -v xray >/dev/null 2>&1 || die "xray binary not found after install"
 }
 
-load_state() { [ -f "$STATE" ] && . "$STATE" || true; }
+load_state() {
+  [ -f "$STATE" ] && . "$STATE" || true
+  # a state written before XHTTP existed describes a raw TCP server
+  if [ -n "${UUID:-}" ] && [ -z "${TRANSPORT:-}" ]; then TRANSPORT=tcp; fi
+  XPATH="${XPATH:-}"
+}
 
 save_state() {
   umask 077
@@ -193,6 +200,8 @@ PUB='$PUB'
 SID='$SID'
 SNI='$SNI'
 PORT='$PORT'
+TRANSPORT='$TRANSPORT'
+XPATH='$XPATH'
 EOS
   chown root:root "$STATE"
   chmod 600 "$STATE"
@@ -236,7 +245,13 @@ EOU
 config_ok() { [ -s "$CONF" ] && xray run -test -c "$CONF" >/dev/null 2>&1; }
 
 write_config() {
-  local tmp; tmp=$(mktemp /tmp/osy-xray.XXXXXX.json) # WARNING: xray requires .json file extension!
+  local tmp NETWORK=tcp CLIENT_FLOW='"flow": "xtls-rprx-vision", ' XHTTP_SETTINGS=""
+  if [ "$TRANSPORT" = xhttp ]; then
+    # XHTTP carries the stream itself: no Vision flow. mode=auto accepts every client mode.
+    NETWORK=xhttp; CLIENT_FLOW=""
+    XHTTP_SETTINGS=$'\n        "xhttpSettings": { "path": "'"$XPATH"'", "mode": "auto" },'
+  fi
+   tmp=$(mktemp /tmp/osy-xray.XXXXXX.json) # WARNING: xray requires .json file extension!
   cat >"$tmp" <<EOC
 {
   "log": { "loglevel": "warning" },
@@ -247,12 +262,12 @@ write_config() {
       "port": $PORT,
       "protocol": "vless",
       "settings": {
-        "clients": [ { "id": "$UUID", "flow": "xtls-rprx-vision", "email": "osy" } ],
+        "clients": [ { "id": "$UUID", $CLIENT_FLOW"email": "osy" } ],
         "decryption": "none"
       },
       "streamSettings": {
-        "network": "tcp",
-        "security": "reality",
+        "network": "$NETWORK",
+        "security": "reality",$XHTTP_SETTINGS
         "realitySettings": {
           "show": false,
           "dest": "$SNI:443",
@@ -298,8 +313,8 @@ emit_result() {
   local ver
   ver=$(xray version 2>/dev/null || true)
   ver=$(awk 'NR == 1 { print $2 }' <<<"$ver")
-  printf 'OSY_RESULT {"uuid":"%s","public_key":"%s","short_id":"%s","sni":"%s","port":%s,"version":"%s"}\n' \
-    "$UUID" "$PUB" "$SID" "$SNI" "$PORT" "${ver:-unknown}"
+  printf 'OSY_RESULT {"uuid":"%s","public_key":"%s","short_id":"%s","sni":"%s","port":%s,"version":"%s","transport":"%s","path":"%s"}\n' \
+    "$UUID" "$PUB" "$SID" "$SNI" "$PORT" "${ver:-unknown}" "$TRANSPORT" "$XPATH"
 }
 
 # ---------- actions -------------------------------------------------------
@@ -330,6 +345,7 @@ case "$ACTION" in
     command -v xray >/dev/null 2>&1 || { log "xray is not installed"; exit 3; }
     load_state
     [ -n "${UUID:-}" ] || { log "no osy-managed config on this server"; exit 3; }
+    if [ -n "${XRAY_TRANSPORT:-}" ] && [ "$XRAY_TRANSPORT" != "$TRANSPORT" ]; then log "server uses $TRANSPORT, $XRAY_TRANSPORT requested"; exit 3; fi
     config_ok || { log "config $CONF is missing, empty or invalid"; exit 3; }
     exec_line=$(systemctl show xray -p ExecStart --value 2>/dev/null || true)
     grep -qF -- "$CONF" <<<"$exec_line" || { log "systemd unit does not use $CONF"; exit 3; }
@@ -368,7 +384,7 @@ ensure_deps
 command -v xray >/dev/null 2>&1 || install_xray
 ensure_user
 
-UUID=""; PRIV=""; PUB=""; SID=""; SNI=""; PORT=""
+UUID=""; PRIV=""; PUB=""; SID=""; SNI=""; PORT=""; TRANSPORT=""; XPATH=""
 load_state
 [ "$ACTION" = rotate ] && { UUID=""; PRIV=""; PUB=""; SID=""; }
 
@@ -379,6 +395,13 @@ if [ -z "$PRIV" ] || [ -z "$PUB" ]; then
 fi
 [ -n "$UUID" ] || UUID=$(xray uuid)
 [ -n "$SID" ]  || SID=$(openssl rand -hex 8)
+
+# raw TCP by default; an explicit XRAY_TRANSPORT wins, otherwise the server keeps the transport it
+# already has (a plain `install` never switches a working server). Keys, UUID and port are kept.
+TRANSPORT="${XRAY_TRANSPORT:-${TRANSPORT:-tcp}}"
+case "$TRANSPORT" in xhttp|tcp) ;; *) die "bad transport '$TRANSPORT' (tcp or xhttp)";; esac
+if [ "$TRANSPORT" = xhttp ] && [ -z "$XPATH" ]; then XPATH="/$(openssl rand -hex 6)"; fi
+[ "$TRANSPORT" = xhttp ] || XPATH=""
 
 PORT="${XRAY_PORT:-${PORT:-443}}"
 case "$PORT" in ''|*[!0-9]*) die "bad port '$PORT'";; esac

@@ -1,37 +1,13 @@
+//! Persistent SOCKS5 proxy over SSH (`ssh -D`).
+//!
+//! The tunnel runs on the USER's machine, next to the programs that use it, not in the agent: a
+//! client script starts a small supervisor loop that keeps `ssh -N -D 127.0.0.1:<port>` alive
+//! (it reconnects after a drop; `ServerAlive*` options detect dead sessions). The agent keeps no
+//! state: a pid file in `$XDG_RUNTIME_DIR` (or `/tmp`) on the client tells which tunnel runs.
+
 use crate::{prelude::*, utils};
 
 use anylm::Schema;
-use russh::client::Handle;
-use std::{
-    collections::HashMap,
-    net::{Ipv4Addr, Ipv6Addr},
-    sync::{
-        LazyLock,
-        atomic::{AtomicU64, Ordering},
-    },
-};
-use tokio::{
-    io::{AsyncReadExt, AsyncWriteExt},
-    net::{TcpListener, TcpStream},
-    sync::{Mutex, oneshot},
-    task::JoinHandle,
-};
-
-type Session = Handle<utils::SshClientHandler>;
-
-/// A running tunnel: its stop signal, worker task and the parameters needed to restart it.
-struct TunnelEntry {
-    id: u64,
-    host: String,
-    ssh_file: Option<String>,
-    stop: oneshot::Sender<()>,
-    task: JoinHandle<()>,
-}
-
-// Registry for active SSH tunnels.
-static ACTIVE_TUNNELS: LazyLock<Mutex<HashMap<u16, TunnelEntry>>> =
-    LazyLock::new(|| Mutex::new(HashMap::new()));
-static NEXT_ID: AtomicU64 = AtomicU64::new(1);
 
 #[derive(Debug, Clone, Deserialize, Schema)]
 pub struct TunnelAction {
@@ -43,197 +19,141 @@ pub struct TunnelAction {
     ssh_file: Option<String>,
 }
 
-/// SOCKS5 reply: version, status, reserved, IPv4 address type, zero address and port.
-fn socks_reply(status: u8) -> [u8; 10] {
-    [0x05, status, 0x00, 0x01, 0, 0, 0, 0, 0, 0]
+/// Runs a bash script on the client (`bash -s`, so `/dev/tcp`, `pkill` and friends are available
+/// whatever shell the CLI uses).
+fn bash_script(body: &str) -> String {
+    format!("bash -s <<'OSY_TUNNEL_EOF'\n{body}\nOSY_TUNNEL_EOF")
 }
 
-/// Serves one SOCKS5 `CONNECT` request through the SSH session.
-async fn serve_socks(socket: &mut TcpStream, session: &Session) -> std::io::Result<()> {
-    // greeting
-    let mut head = [0u8; 2];
-    socket.read_exact(&mut head).await?;
-    if head[0] != 0x05 {
-        return Ok(());
-    }
-    let mut methods = vec![0u8; head[1] as usize];
-    socket.read_exact(&mut methods).await?;
-    if !methods.contains(&0x00) {
-        socket.write_all(&[0x05, 0xFF]).await?; // no acceptable auth method
-        return Ok(());
-    }
-    socket.write_all(&[0x05, 0x00]).await?;
+/// Shell snippet: where this tunnel keeps its files, and how to stop the old one.
+fn common(port: u16) -> String {
+    format!(
+        r#"base="${{XDG_RUNTIME_DIR:-/tmp}}/osy-tunnel-{port}"
+alive() {{
+  pid=$(cat "$base.pid" 2>/dev/null)
+  [ -n "$pid" ] && ps -p "$pid" -o args= 2>/dev/null | grep -q "osy-tunnel-{port}"
+}}
+stop_old() {{
+  if alive; then
+    pkill -P "$pid" 2>/dev/null
+    kill "$pid" 2>/dev/null
+    stopped=1
+  fi
+  rm -f "$base.pid" "$base.host" "$base.key"
+}}
+"#
+    )
+}
 
-    // request
-    let mut req = [0u8; 4];
-    socket.read_exact(&mut req).await?;
-    if req[0] != 0x05 || req[1] != 0x01 {
-        socket.write_all(&socks_reply(0x07)).await?; // command not supported
-        return Ok(());
-    }
+/// Stops the tunnel on the client. Prints `OSY_STOPPED` or `OSY_NONE`.
+fn stop_script(port: u16) -> String {
+    bash_script(&format!(
+        "{}stopped=0\nstop_old\nif [ \"$stopped\" = 1 ]; then echo OSY_STOPPED; else echo OSY_NONE; fi",
+        common(port)
+    ))
+}
 
-    let target_host = match req[3] {
-        0x01 => {
-            let mut ip = [0u8; 4];
-            socket.read_exact(&mut ip).await?;
-            Ipv4Addr::from(ip).to_string()
-        }
-        0x03 => {
-            let mut len = [0u8; 1];
-            socket.read_exact(&mut len).await?;
-            let mut domain = vec![0u8; len[0] as usize];
-            socket.read_exact(&mut domain).await?;
-            String::from_utf8_lossy(&domain).to_string()
-        }
-        0x04 => {
-            let mut ip = [0u8; 16];
-            socket.read_exact(&mut ip).await?;
-            Ipv6Addr::from(ip).to_string()
-        }
-        _ => {
-            socket.write_all(&socks_reply(0x08)).await?; // address type not supported
-            return Ok(());
-        }
+/// Prints `OSY_ACTIVE` + `OSY_HOST=` + `OSY_KEY=`, or `OSY_INACTIVE`.
+fn state_script(port: u16) -> String {
+    bash_script(&format!(
+        r#"{}if alive; then
+  echo OSY_ACTIVE
+  echo "OSY_HOST=$(cat "$base.host" 2>/dev/null)"
+  echo "OSY_KEY=$(cat "$base.key" 2>/dev/null)"
+else
+  echo OSY_INACTIVE
+fi"#,
+        common(port)
+    ))
+}
+
+/// Starts the tunnel (replacing a running one). Exit 41: port busy, 42: did not come up.
+fn start_script(port: u16, host: &str, key: Option<&str>, ssh_command: &str) -> String {
+    // the supervisor: reconnects 2 s after every drop of the SSH session
+    let supervisor = format!("while :; do {ssh_command}; sleep 2; done");
+    bash_script(&format!(
+        r#"{common}stopped=0
+stop_old
+[ "$stopped" = 1 ] && sleep 1
+if (exec 3<>/dev/tcp/127.0.0.1/{port}) 2>/dev/null; then
+  echo "port {port} is already in use" >&2
+  exit 41
+fi
+S=""; command -v setsid >/dev/null 2>&1 && S=setsid
+$S nohup bash -c {supervisor} osy-tunnel-{port} >"$base.log" 2>&1 </dev/null &
+echo $! > "$base.pid"
+printf '%s' {host} > "$base.host"
+printf '%s' {key} > "$base.key"
+for i in 1 2 3 4 5 6 7 8; do
+  sleep 1
+  alive || break
+  if (exec 3<>/dev/tcp/127.0.0.1/{port}) 2>/dev/null; then echo OSY_STARTED; exit 0; fi
+done
+tail -n 5 "$base.log" >&2 2>/dev/null
+stop_old
+exit 42"#,
+        common = common(port),
+        supervisor = utils::shell_quote(&supervisor),
+        host = utils::shell_quote(host),
+        key = utils::shell_quote(key.unwrap_or("")),
+    ))
+}
+
+/// The running tunnel on `port`: its host and key, or `None`.
+async fn running(tx: &Sender<Bytes>, port: u16) -> Result<Option<(String, Option<String>)>> {
+    let out = utils::run_client(tx, &state_script(port), utils::QUICK).await?;
+    if !out.stdout.contains("OSY_ACTIVE") {
+        return Ok(None);
+    }
+    let field = |name: &str| {
+        out.stdout
+            .lines()
+            .find_map(|l| l.strip_prefix(name))
+            .map(|v| v.trim().to_string())
+            .filter(|v| !v.is_empty())
     };
-
-    let mut port_buf = [0u8; 2];
-    socket.read_exact(&mut port_buf).await?;
-    let target_port = u16::from_be_bytes(port_buf);
-
-    match session
-        .channel_open_direct_tcpip(target_host, target_port as u32, "127.0.0.1", 0)
-        .await
-    {
-        Ok(channel) => {
-            socket.write_all(&socks_reply(0x00)).await?;
-            let mut channel_stream = channel.into_stream();
-            let _ = tokio::io::copy_bidirectional(&mut channel_stream, socket).await;
-        }
-        Err(_) => {
-            // tell the client instead of leaving it hanging
-            socket.write_all(&socks_reply(0x05)).await?; // connection refused
-        }
-    }
-    Ok(())
+    Ok(Some((field("OSY_HOST=").unwrap_or_default(), field("OSY_KEY="))))
 }
 
-/// Re-establishes the SSH session with exponential backoff.
-#[log(host, ssh_file)]
-async fn reconnect(host: &str, ssh_file: Option<&str>) -> Option<Session> {
-    let mut delay = 1u64;
-    for attempt in 1..=5 {
-        match utils::SshConnection::connect(host, ssh_file).await {
-            Ok(conn) => {
-                info!("SSH session to `{host}` re-established (attempt {attempt}).");
-                return Some(conn.session);
-            }
-            Err(e) => {
-                warn!("Reconnect to `{host}` failed (attempt {attempt}): {e}");
-                tokio::time::sleep(Duration::from_secs(delay)).await;
-                delay = (delay * 2).min(16);
-            }
-        }
-    }
-    None
+/// Stops the tunnel on `port`. Returns `false` if nothing was running there.
+async fn stop_tunnel(tx: &Sender<Bytes>, port: u16) -> Result<bool> {
+    let out = utils::run_client(tx, &stop_script(port), utils::QUICK).await?;
+    Ok(out.stdout.contains("OSY_STOPPED"))
 }
 
-/// Stops the tunnel on `port` and waits until its listener is really released.
-/// Returns `false` if nothing was running there.
-#[log(port)]
-async fn stop_tunnel(port: u16) -> bool {
-    let entry = {
-        let mut guard = ACTIVE_TUNNELS.lock().await;
-        guard.remove(&port)
-    };
+async fn start_tunnel(
+    tx: &Sender<Bytes>,
+    port: u16,
+    host: String,
+    ssh_file: Option<String>,
+) -> Result<()> {
+    // checks the VPS and the key first, with a readable error
+    let conn = utils::SshConnection::connect(tx, &host, ssh_file.as_deref()).await?;
+    let ssh = conn.ssh_command(&format!("-N -o ExitOnForwardFailure=yes -D 127.0.0.1:{port}"));
 
-    match entry {
-        Some(entry) => {
-            let _ = entry.stop.send(());
-            // the port is free again only after the worker dropped its listener
-            let _ = tokio::time::timeout(Duration::from_secs(3), entry.task).await;
-            true
-        }
-        None => false,
+    let out = utils::run_client(
+        tx,
+        &start_script(port, &host, ssh_file.as_deref(), &ssh),
+        utils::QUICK,
+    )
+    .await?;
+    match out.code {
+        Some(0) if out.stdout.contains("OSY_STARTED") => Ok(()),
+        Some(41) => Err(Error::Custom(format!(
+            "Port {port} is already in use on your computer."
+        ))
+        .into()),
+        Some(42) => Err(Error::Custom(format!(
+            "The SSH tunnel did not come up: {}",
+            out.stderr.trim()
+        ))
+        .into()),
+        _ => Err(Error::Custom(format!(
+            "Failed to start the tunnel: {}",
+            out.stderr.trim()
+        ))
+        .into()),
     }
-}
-
-#[log(port, host, ssh_file)]
-async fn start_tunnel(port: u16, host: String, ssh_file: Option<String>) -> Result<()> {
-    if stop_tunnel(port).await {
-        info!("Stopped existing tunnel on port `{port}` before starting a new one.");
-    }
-
-    let listener = TcpListener::bind(("127.0.0.1", port))
-        .await
-        .map_err(|e| Error::Custom(format!("Port {port} is already in use or bind failed: {e}")))?;
-
-    let conn = utils::SshConnection::connect(&host, ssh_file.as_deref()).await?;
-    let mut session = Arc::new(conn.session);
-
-    let id = NEXT_ID.fetch_add(1, Ordering::Relaxed);
-    let (stop_tx, mut stop_rx) = oneshot::channel::<()>();
-
-    let worker_host = host.clone();
-    let worker_key = ssh_file.clone();
-    let task = tokio::spawn(async move {
-        let mut health = tokio::time::interval(Duration::from_secs(5));
-
-        loop {
-            tokio::select! {
-                _ = &mut stop_rx => {
-                    info!("Shutdown signal received. Stopping SOCKS5 proxy on port `{port}`...");
-                    break;
-                }
-                _ = health.tick() => {
-                    // a dead SSH session would silently break every new connection
-                    if session.is_closed() {
-                        warn!("SSH session of the tunnel on port `{port}` is closed, reconnecting...");
-                        match reconnect(&worker_host, worker_key.as_deref()).await {
-                            Some(new_session) => session = Arc::new(new_session),
-                            None => {
-                                error!("Could not restore the SSH session, stopping the tunnel on port `{port}`.");
-                                break;
-                            }
-                        }
-                    }
-                }
-                accept_res = listener.accept() => {
-                    let (mut socket, _) = match accept_res {
-                        Ok(res) => res,
-                        Err(e) => {
-                            error!("Failed to accept TCP connection on port `{port}`: {e}");
-                            break;
-                        }
-                    };
-
-                    let session_clone = Arc::clone(&session);
-                    tokio::spawn(async move {
-                        let _ = serve_socks(&mut socket, &session_clone).await;
-                    });
-                }
-            }
-        }
-
-        drop(listener);
-        // remove our own registry entry only (a newer tunnel may already own the port)
-        let mut guard = ACTIVE_TUNNELS.lock().await;
-        if guard.get(&port).map(|e| e.id) == Some(id) {
-            guard.remove(&port);
-        }
-        info!("SOCKS5 Proxy loop exited for port `{port}`.");
-    });
-
-    ACTIVE_TUNNELS.lock().await.insert(
-        port,
-        TunnelEntry {
-            id,
-            host,
-            ssh_file,
-            stop: stop_tx,
-            task,
-        },
-    );
-    Ok(())
 }
 
 #[log()]
@@ -242,7 +162,7 @@ pub async fn handle_start(tx: Sender<Bytes>, query: ToolQuery<TunnelAction>) -> 
     let port = payload.port.unwrap_or(1080);
     let vps = utils::resolve_host(payload.host.as_deref())?;
 
-    start_tunnel(port, vps.clone(), payload.ssh_file).await?;
+    start_tunnel(&tx, port, vps.clone(), payload.ssh_file).await?;
 
     tx.send(
         Event::Answer(format!(
@@ -259,7 +179,7 @@ pub async fn handle_stop(tx: Sender<Bytes>, query: ToolQuery<TunnelAction>) -> R
     let ToolQuery { payload, .. } = query;
     let port = payload.port.unwrap_or(1080);
 
-    let msg = if stop_tunnel(port).await {
+    let msg = if stop_tunnel(&tx, port).await? {
         format!("Successfully stopped SOCKS5 proxy tunnel on port `{port}`.")
     } else {
         format!("No active proxy tunnel found running on port `{port}`.")
@@ -276,13 +196,10 @@ pub async fn handle_restart(tx: Sender<Bytes>, query: ToolQuery<TunnelAction>) -
     let port = payload.port.unwrap_or(1080);
 
     // a restart without arguments keeps the host and key of the running tunnel
-    let previous = {
-        let guard = ACTIVE_TUNNELS.lock().await;
-        guard
-            .get(&port)
-            .map(|e| (e.host.clone(), e.ssh_file.clone()))
+    let (prev_host, prev_key) = match running(&tx, port).await? {
+        Some((host, key)) => (Some(host).filter(|h| !h.is_empty()), key),
+        None => (None, None),
     };
-    let (prev_host, prev_key) = previous.unzip();
 
     let vps = match payload.host.as_deref().filter(|h| !h.trim().is_empty()) {
         Some(h) => h.to_string(),
@@ -291,9 +208,9 @@ pub async fn handle_restart(tx: Sender<Bytes>, query: ToolQuery<TunnelAction>) -
             None => utils::resolve_host(None)?,
         },
     };
-    let key = payload.ssh_file.or(prev_key.flatten());
+    let key = payload.ssh_file.or(prev_key);
 
-    start_tunnel(port, vps.clone(), key).await?;
+    start_tunnel(&tx, port, vps.clone(), key).await?;
 
     tx.send(
         Event::Answer(format!(
@@ -310,21 +227,9 @@ pub async fn handle_status(tx: Sender<Bytes>, query: ToolQuery<TunnelAction>) ->
     let ToolQuery { payload, .. } = query;
     let port = payload.port.unwrap_or(1080);
 
-    let running = {
-        let mut guard = ACTIVE_TUNNELS.lock().await;
-        match guard.get(&port) {
-            Some(entry) if !entry.task.is_finished() => Some(entry.host.clone()),
-            Some(_) => {
-                guard.remove(&port); // worker died, drop the stale entry
-                None
-            }
-            None => None,
-        }
-    };
-
-    let msg = match running {
-        Some(host) => format!(
-            "Tunnel status for port `{port}`: **ACTIVE** (via `{host}`, SSH session is monitored and auto-reconnected)"
+    let msg = match running(&tx, port).await? {
+        Some((host, _)) => format!(
+            "Tunnel status for port `{port}`: **ACTIVE** (via `{host}`, runs on your computer and reconnects by itself)"
         ),
         None => format!("No active proxy tunnel found listening on port `{port}`."),
     };
@@ -332,4 +237,20 @@ pub async fn handle_status(tx: Sender<Bytes>, query: ToolQuery<TunnelAction>) ->
     info!("{msg}");
     tx.send(Event::Answer(msg).into()).await?;
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn start_script_supervises_ssh_and_checks_the_port() {
+        let s = start_script(1080, "root@1.2.3.4", None, "ssh -N -D 127.0.0.1:1080 -- 'root@1.2.3.4'");
+        assert!(s.starts_with("bash -s <<'OSY_TUNNEL_EOF'\n") && s.ends_with("\nOSY_TUNNEL_EOF"), "{s}");
+        assert!(s.contains("osy-tunnel-1080"), "{s}");
+        assert!(s.contains("while :; do ssh -N -D 127.0.0.1:1080"), "{s}");
+        assert!(s.contains("exit 41") && s.contains("exit 42"), "{s}");
+        // a tunnel needs no root on the client
+        assert!(!s.contains("sudo"), "{s}");
+    }
 }

@@ -1,44 +1,50 @@
-//! Xray skill: VLESS + REALITY + XTLS-Vision (no domain, no certificate).
+//! Proxy skill: VLESS + REALITY + XTLS-Vision over raw TCP (default) or XHTTP, no domain, no certificate.
+//!
+//! Raw TCP is the default (the fastest). `transport=xhttp` is the alternative for networks where
+//! long TCP sessions get banned quickly: slower, but reliable. A plain `install` never switches a
+//! server that already works; only an explicit `transport` does.
 //!
 //! Flat tools that adapt to the current state (no `server`/`client` choice for the caller):
 //!
 //! * `install`, `rotate`  — set up / re-key the VPS server over SSH **and** the local TUN client.
 //!   `install` joins an already working server without touching it, so it also configures a
-//!   second machine (via SSH, or just from a copied `xray.toml`).
+//!   second machine. `transport=xhttp|tcp` re-deploys the server with that transport.
 //! * `status`, `restart`, `logs`, `uninstall` — act on both sides, auto-detecting what exists.
 //! * `start`, `stop`, `link` — local client on/off, share link (as a QR code) for phones.
-//! * `refresh` — fast path after hand-editing `xray.toml`: rebuilds the client config and restarts
-//!   only the local client (the server is not touched).
+//! * `refresh` — fast path after hand-editing `proxy.toml`: reloads the file, rebuilds the client
+//!   config and restarts only the local client (the server is not touched).
 //! * `rules`, `add_rule`, `remove_rule`, `set_default` — the routing lists.
 //!
-//! Everything lives in one portable TOML file (`~/.config/osy-infra/xray.toml`, see `config.rs`):
-//! the `[server]` profile written by `install`, `[settings]` and the `[routing]` lists. Copy it to
-//! another machine to reuse the same server and routing. Edit it by hand and run `refresh`.
+//! Everything lives in one portable TOML file (`~/.config/osy-infra/proxy.toml`), the [`Proxy`]
+//! config in `config.rs`: the `[server]` profile written by `install`, `[settings]` and the
+//! `[routing]` lists. The `atoman` config machinery reads and writes it, this module never
+//! touches the file system.
 //!
-//! The agent never spawns processes itself: the user and the kernel may be on different machines.
-//! Everything that touches the user's computer (systemd, `/etc`, the `xray` binary) is a script
-//! sent to the client with `event!(Dialog::silent_script(..))`, see `utils::client`. Scripts that
-//! need root start with `sudo`, so the CLI asks for the password itself. The VPS is managed over
-//! SSH as before.
+//! The agent never spawns processes itself and never reads or writes files: the user and the
+//! kernel may be on different machines and the agent is isolated. Everything that touches the
+//! user's computer (systemd, `/etc`, the `xray` binary) is a shell script sent to the client with
+//! `event!(Dialog::silent_script(..))`, see `utils::client`. Scripts that need root start with
+//! `sudo`, so the CLI asks for the password itself. The VPS is managed over SSH.
 
 use crate::{
     prelude::*,
     utils::{self, ExecOutput, SshConnection},
 };
 
+use crate::config::{self, Bucket, Rules, Server, Transport};
+
 use std::{net::IpAddr, sync::LazyLock};
-use tokio::fs;
 
-mod config;
-use config::{Bucket, Config, Profile, Rules};
+const SERVER_SCRIPT: &str = include_str!("../../scripts/proxy_server.sh");
 
-const SERVER_SCRIPT: &str = include_str!("../../scripts/xray_server.sh");
-
-const UNIT_NAME: &str = "osy-xray";
-const ETC_DIR: &str = "/etc/osy-xray";
+const UNIT_NAME: &str = "osy-proxy";
+const ETC_DIR: &str = "/etc/osy-proxy";
+/// Names used before the skill was renamed; removed on install/uninstall.
+const LEGACY_UNIT_NAME: &str = "osy-xray";
+const LEGACY_ETC_DIR: &str = "/etc/osy-xray";
 const TUN_NAME: &str = "osy0";
 
-/// Serializes config applications (tool calls and the file watcher).
+/// Serializes config applications.
 static APPLY_LOCK: LazyLock<Mutex<()>> = LazyLock::new(|| Mutex::new(()));
 
 // ---------------------------------------------------------------------------
@@ -56,6 +62,9 @@ pub struct InstallAction {
     pub port: Option<u16>,
     /// REALITY camouflage host (a TLS 1.3 + h2 site). Omit to auto-pick the fastest vetted one.
     pub sni: Option<String>,
+    /// Transport: `tcp` (default: raw VLESS + Vision, the fastest) or `xhttp` (slower, but long
+    /// TCP sessions get banned quickly; pick it where raw TCP gets banned).
+    pub transport: Option<String>,
     /// Pin an Xray release (e.g. 'v26.6.27'). Omit for the latest.
     pub version: Option<String>,
     /// Limit the work to one side: `server` (VPS only) or `client` (local TUN client only, needs a
@@ -120,114 +129,88 @@ struct RulesAction {
 }
 
 // ---------------------------------------------------------------------------
-// Paths
+// Config (proxy.toml): server profile + settings + routing, see `config.rs`
 // ---------------------------------------------------------------------------
 
-fn state_dir() -> PathBuf {
-    path!("$state$/xray")
-}
-
-/// The one portable config: server profile, client settings and routing lists
-/// (`~/.config/osy-infra/xray.toml`).
+/// Where the portable config lives (`~/.config/osy-infra/proxy.toml`).
 fn config_path() -> PathBuf {
-    path!("$config$/xray.toml")
+    Proxy::path()
 }
 
-/// Where versions before 0.4 kept it (`~/.config/osy-infra/xray/xray.toml`).
-fn legacy_config_path() -> PathBuf {
-    path!("$config$/xray/xray.toml")
+/// The parts of `proxy.toml` the tools work with.
+struct Loaded {
+    server: Option<Server>,
+    rules: Rules,
 }
 
-fn generated_config_path() -> PathBuf {
-    state_dir().join("client.json")
+/// Current in-memory `proxy.toml` (`refresh` re-reads the file).
+async fn load_config() -> Result<Loaded> {
+    let cfg = Proxy::get();
+    let cfg = Proxy::clone(&cfg);
+    let rules = cfg.rules();
+    Ok(Loaded {
+        server: cfg.server,
+        rules,
+    })
 }
 
-// ---------------------------------------------------------------------------
-// Config file (xray.toml): server profile + settings + routing, see `config.rs`
-// ---------------------------------------------------------------------------
-
-/// Writes a file readable by the owner only (it holds the REALITY key material), atomically.
-async fn write_private(path: &Path, content: &str) -> Result<()> {
-    let tmp = path.with_extension("tmp");
-    fs::write(&tmp, content).await?;
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        fs::set_permissions(&tmp, std::fs::Permissions::from_mode(0o600)).await?;
-    }
-    fs::rename(&tmp, path).await?;
+/// Re-reads `proxy.toml` from disk (after a hand edit). A broken file is reported with its line
+/// and the previous in-memory config stays in use.
+async fn reload_config() -> Result<()> {
+    let fresh = Proxy::read().await.map_err(|e| {
+        Error::Custom(format!(
+            "`{}` could not be read: {e}",
+            config_path().display()
+        ))
+    })?;
+    let mut guard = Proxy::lock().await;
+    *guard = fresh;
     Ok(())
 }
 
-/// Text of `xray.toml`; the commented template is created on first use.
-async fn read_config_text() -> Result<String> {
-    let path = config_path();
-    match fs::read_to_string(&path).await {
-        Ok(text) => Ok(text),
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
-            if let Some(dir) = path.parent() {
-                fs::create_dir_all(dir).await?;
-            }
-
-            // one-time move from the old location, so an existing setup keeps working
-            let legacy = legacy_config_path();
-            if let Ok(old) = fs::read_to_string(&legacy).await {
-                write_private(&path, &old).await?;
-                let _ = fs::remove_file(&legacy).await;
-                info!(
-                    "Moved xray.toml from `{}` to `{}`.",
-                    legacy.display(),
-                    path.display()
-                );
-                return Ok(old);
-            }
-
-            write_private(&path, config::TEMPLATE).await?;
-            Ok(config::TEMPLATE.to_string())
-        }
-        Err(e) => Err(e.into()),
-    }
-}
-
-async fn write_config_text(text: &str) -> Result<()> {
-    write_private(&config_path(), text).await
-}
-
-/// Parsed `xray.toml`. Fails (with the TOML error and its line) only if the file is not valid TOML.
-async fn load_config() -> Result<Config> {
-    let text = read_config_text().await?;
-    Ok(config::parse(&text).map_err(Error::Custom)?)
+/// Edits `proxy.toml` on a copy and saves it; the closure's error leaves everything untouched.
+async fn edit_config<R>(f: impl FnOnce(&mut Proxy) -> StdResult<R, String>) -> Result<R> {
+    let mut guard = Proxy::lock().await;
+    let mut draft: Proxy = Proxy::clone(&guard);
+    let out = f(&mut draft).map_err(Error::Custom)?;
+    **guard = draft;
+    guard.save().await?;
+    Ok(out)
 }
 
 fn no_server_error() -> Error {
     Error::Custom(format!(
-        "No server is configured yet. Run the `install` tool (with the VPS `host`), or copy an \
-         `xray.toml` that has a [server] section to `{}` and run `install`.",
+        "No server is configured yet. Run the `install` tool (with the VPS `host`), or copy a \
+         `proxy.toml` that has a [server] section to `{}`, call `refresh` and run `install`.",
         config_path().display()
     ))
 }
 
-/// Splits a parsed config into the server profile and the routing rules.
-fn split_config(cfg: Config) -> Result<(Profile, Rules)> {
-    let profile = cfg.server.ok_or_else(no_server_error)?;
-    Ok((profile, cfg.rules))
+/// Splits a loaded config into the server profile and the routing rules.
+fn split_config(cfg: Loaded) -> Result<(Server, Rules)> {
+    let server = cfg.server.ok_or_else(no_server_error)?;
+    Ok((server, cfg.rules))
 }
 
-async fn load_profile() -> Result<Profile> {
+async fn load_profile() -> Result<Server> {
     Ok(load_config().await?.server.ok_or_else(no_server_error)?)
 }
 
-async fn save_profile(profile: &Profile) -> Result<()> {
-    let text = read_config_text().await?;
-    let new = config::set_server(&text, profile).map_err(Error::Custom)?;
-    write_config_text(&new).await
+async fn save_profile(profile: &Server) -> Result<()> {
+    edit_config(|p| {
+        p.server = Some(profile.clone());
+        Ok(())
+    })
+    .await
 }
 
 /// Drops the `[server]` section (the routing and settings stay).
 async fn clear_profile() -> Result<()> {
-    let text = read_config_text().await?;
-    let new = config::clear_server(&text).map_err(Error::Custom)?;
-    write_config_text(&new).await
+    edit_config(|p| {
+        p.server = None;
+        Ok(())
+    })
+    .await
 }
 
 /// A process name longer than 15 bytes can show up truncated (kernel `comm`), so match both.
@@ -301,7 +284,7 @@ fn bucket_rules(
 /// `geosite` / `geoip` tell whether the client machine has `geosite.dat` / `geoip.dat` (entries
 /// that need a missing file are skipped, otherwise Xray would refuse to start).
 fn build_client_config(
-    profile: &Profile,
+    profile: &Server,
     rules: &Rules,
     geosite: bool,
     geoip: bool,
@@ -363,6 +346,32 @@ fn build_client_config(
         system_routes.push("::/0");
     }
 
+    let mut reality = json!({
+        "fingerprint": rules.fingerprint,
+        "serverName": profile.sni,
+        // `password` is the current name, `publicKey` the pre-2025 one: send both
+        "password": profile.public_key,
+        "publicKey": profile.public_key,
+        "shortId": profile.short_id,
+        "spiderX": "/"
+    });
+    // XHTTP carries the VLESS stream itself: the Vision flow exists only for raw TCP
+    let (user, stream) = match profile.transport {
+        Transport::Tcp => (
+            json!({ "id": profile.uuid, "encryption": "none", "flow": "xtls-rprx-vision" }),
+            json!({ "network": "tcp", "security": "reality", "realitySettings": reality.take() }),
+        ),
+        Transport::Xhttp => (
+            json!({ "id": profile.uuid, "encryption": "none" }),
+            json!({
+                "network": "xhttp",
+                "security": "reality",
+                "realitySettings": reality.take(),
+                "xhttpSettings": { "path": profile.path, "mode": rules.xhttp_mode }
+            }),
+        ),
+    };
+
     let config = json!({
         "log": { "loglevel": "warning" },
         "inbounds": [{
@@ -387,30 +396,12 @@ fn build_client_config(
             {
                 "tag": "proxy",
                 "protocol": "vless",
-                "settings": {
-                    "vnext": [{
-                        "address": profile.host,
-                        "port": profile.port,
-                        "users": [{
-                            "id": profile.uuid,
-                            "encryption": "none",
-                            "flow": "xtls-rprx-vision"
-                        }]
-                    }]
-                },
-                "streamSettings": {
-                    "network": "tcp",
-                    "security": "reality",
-                    "realitySettings": {
-                        "fingerprint": rules.fingerprint,
-                        "serverName": profile.sni,
-                        // `password` is the current name, `publicKey` the pre-2025 one: send both
-                        "password": profile.public_key,
-                        "publicKey": profile.public_key,
-                        "shortId": profile.short_id,
-                        "spiderX": "/"
-                    }
-                }
+                "settings": { "vnext": [{
+                    "address": profile.host,
+                    "port": profile.port,
+                    "users": [user]
+                }] },
+                "streamSettings": stream
             },
             { "tag": "direct", "protocol": "freedom" },
             { "tag": "block", "protocol": "blackhole" }
@@ -550,9 +541,9 @@ struct Applied {
     changed: bool,
 }
 
-/// Regenerates the client config from `xray.toml`, validates it **on the client** and installs it
+/// Regenerates the client config from `proxy.toml`, validates it **on the client** and installs it
 /// into `/etc/osy-xray`. It does not restart anything: the caller decides (`service_control`).
-/// `force` rewrites the file even if nothing changed since the last run.
+/// `force` rewrites the file even if it is identical to the installed one.
 async fn apply_config(tx: &Sender<Bytes>, state: &ClientState, force: bool) -> Result<Applied> {
     let _guard = APPLY_LOCK.lock().await;
 
@@ -565,33 +556,19 @@ async fn apply_config(tx: &Sender<Bytes>, state: &ClientState, force: bool) -> R
         notes.push_str(&format!("\n⚠️ {w}"));
     }
 
-    let cache = generated_config_path();
-    let unchanged = !force
-        && fs::read_to_string(&cache)
-            .await
-            .map(|old| old == rendered)
-            .unwrap_or(false);
-    if unchanged {
-        return Ok(Applied {
-            message: format!("Client config is already up to date.{notes}"),
-            changed: false,
-        });
-    }
-
-    if state.xray.is_none() {
-        return Err(
-            Error::Custom("Xray is not installed locally. Run the `install` tool.".into()).into(),
-        );
-    }
-
-    // The config travels inside the script (the client has no access to the agent's files).
-    // It is validated in a scratch file first: a broken rule must never replace the working one.
+    // The config travels inside the script (the agent has no access to the client's files) and the
+    // comparison with the installed one happens on the client too. It is validated in a scratch
+    // file first: a broken rule must never replace the working one.
     let script = utils::sudo_bash(
-        &r#"tmp=$(mktemp /tmp/osy-xray.XXXXXX.json)
+        &r#"tmp=$(mktemp /tmp/osy-proxy.XXXXXX.json)
 trap 'rm -f "$tmp"' EXIT
 cat > "$tmp" <<'OSY_CLIENT_JSON_EOF'
 @JSON@
 OSY_CLIENT_JSON_EOF
+if [ "@FORCE@" != 1 ] && [ -f @ETC@/client.json ] && cmp -s "$tmp" @ETC@/client.json; then
+  echo OSY_UNCHANGED
+  exit 0
+fi
 xray_bin=$(command -v xray) || { echo "xray is not installed" >&2; exit 21; }
 if ! test_out=$("$xray_bin" run -test -c "$tmp" 2>&1); then
   printf '%s\n' "$test_out" >&2
@@ -601,11 +578,18 @@ install -d -m 755 @ETC@
 install -m 600 -o root -g root "$tmp" @ETC@/client.json
 echo OSY_APPLIED"#
             .replace("@ETC@", ETC_DIR)
+            .replace("@FORCE@", if force { "1" } else { "0" })
             .replace("@JSON@", &rendered),
     );
     let out = utils::run_client(tx, &script, utils::LONG).await?;
     match out.code {
         Some(0) => {}
+        Some(21) => {
+            return Err(
+                Error::Custom("Xray is not installed locally. Run the `install` tool.".into())
+                    .into(),
+            );
+        }
         Some(22) => {
             return Err(Error::Custom(format!(
                 "Xray rejected the generated config, the working config was left untouched:\n{}",
@@ -622,10 +606,17 @@ echo OSY_APPLIED"#
         }
     }
 
-    write_private_dir(&cache, &rendered).await?;
+    if out.stdout.contains("OSY_UNCHANGED") {
+        return Ok(Applied {
+            message: format!("Client config is already up to date.{notes}"),
+            changed: false,
+        });
+    }
+
     Ok(Applied {
         message: format!(
-            "Client config updated ({} proxy, {} direct, {} block entries; default: {}).{notes}",
+            "Client config updated ({}, {} proxy, {} direct, {} block entries; default: {}).{notes}",
+            profile.transport.as_str(),
             rules.proxy.len(),
             rules.direct.len(),
             rules.block.len(),
@@ -637,14 +628,6 @@ echo OSY_APPLIED"#
         ),
         changed: true,
     })
-}
-
-/// `write_private` that also creates the parent directory.
-async fn write_private_dir(path: &Path, content: &str) -> Result<()> {
-    if let Some(dir) = path.parent() {
-        fs::create_dir_all(dir).await?;
-    }
-    write_private(path, content).await
 }
 
 async fn install_client(tx: &Sender<Bytes>) -> Result<()> {
@@ -674,9 +657,13 @@ async fn install_client(tx: &Sender<Bytes>) -> Result<()> {
 
     event!(Thinking("Installing and starting the systemd service..."))?;
     let script = utils::sudo_bash(
-        &r#"cat > /etc/systemd/system/@UNIT@.service <<'OSYUNIT'
+        &r#"# the skill used to be called xray: stop the old unit, it would hold the TUN interface
+systemctl disable --now @LEGACY@ >/dev/null 2>&1 || true
+rm -f /etc/systemd/system/@LEGACY@.service
+rm -rf @LEGACY_ETC@
+cat > /etc/systemd/system/@UNIT@.service <<'OSYUNIT'
 [Unit]
-Description=Osy Xray client (TUN, VLESS + REALITY)
+Description=Osy proxy client (TUN, VLESS + REALITY)
 After=network-online.target
 Wants=network-online.target
 
@@ -695,6 +682,8 @@ systemctl enable @UNIT@ >/dev/null 2>&1
 systemctl restart @UNIT@
 sleep 2
 if systemctl is-active --quiet @UNIT@; then echo OSY_STATE=active; else echo OSY_STATE=inactive; journalctl -u @UNIT@ -n 25 --no-pager 2>&1 || true; fi"#
+            .replace("@LEGACY_ETC@", LEGACY_ETC_DIR)
+            .replace("@LEGACY@", LEGACY_UNIT_NAME)
             .replace("@UNIT@", UNIT_NAME)
             .replace("@XRAY@", &xray)
             .replace("@ETC@", ETC_DIR),
@@ -862,6 +851,10 @@ struct ServerResult {
     sni: String,
     port: u16,
     version: String,
+    #[serde(default)]
+    transport: String,
+    #[serde(default)]
+    path: String,
 }
 
 /// Finds the machine-readable `OSY_RESULT {json}` line printed by the server script.
@@ -903,7 +896,7 @@ async fn run_server_script(
 
     let (target, key) = server_target(host, ssh_file).await?;
     event!(Thinking("Connecting to `{target}` via SSH..."))?;
-    let mut conn = SshConnection::connect(&target, key.as_deref()).await?;
+    let mut conn = SshConnection::connect(tx, &target, key.as_deref()).await?;
     let out = conn
         .run_script(SERVER_SCRIPT, &env, tx, Some(Duration::from_secs(900)))
         .await?;
@@ -945,6 +938,15 @@ fn install_env(p: &InstallAction) -> Result<Vec<(&'static str, String)>> {
         }
         env.push(("XRAY_PORT", port.to_string()));
     }
+    if let Some(t) = non_empty(p.transport.as_deref()) {
+        let t = t.to_ascii_lowercase();
+        if t != "xhttp" && t != "tcp" {
+            return Err(
+                Error::Custom(format!("`transport` must be `xhttp` or `tcp`, got `{t}`.")).into(),
+            );
+        }
+        env.push(("XRAY_TRANSPORT", t));
+    }
     if let Some(sni) = non_empty(p.sni.as_deref()) {
         let valid = sni.contains('.')
             && sni
@@ -973,31 +975,38 @@ fn install_env(p: &InstallAction) -> Result<Vec<(&'static str, String)>> {
 // Server side
 // ---------------------------------------------------------------------------
 
-fn profile_from(r: ServerResult, run: &ServerRun) -> (Profile, String) {
-    let profile = Profile {
+fn profile_from(r: ServerResult, run: &ServerRun) -> (Server, String) {
+    let profile = Server {
         host: run.conn.host().to_string(),
         port: r.port,
         uuid: r.uuid,
         public_key: r.public_key,
         short_id: r.short_id,
         sni: r.sni,
+        transport: if r.transport == "xhttp" {
+            Transport::Xhttp
+        } else {
+            Transport::Tcp
+        },
+        path: r.path,
         ssh_target: Some(run.target.clone()),
         ssh_file: run.key.clone(),
     };
     (profile, r.version)
 }
 
-/// Saves the server's profile into `xray.toml` and shows the details and the share link.
+/// Saves the server's profile into `proxy.toml` and shows the details and the share link.
 async fn finish_server(
     tx: &Sender<Bytes>,
     run: &ServerRun,
     r: ServerResult,
     joined: bool,
-) -> Result<Profile> {
+) -> Result<Server> {
     let (profile, version) = profile_from(r, run);
     save_profile(&profile).await?;
 
-    let link = profile.share_link(&load_config().await?.rules.fingerprint);
+    let rules = load_config().await?.rules;
+    let link = profile.share_link(&rules.fingerprint, &rules.xhttp_mode);
     let headline = if joined {
         format!(
             "✅ Joined the existing Xray {version} on `{}`:{}. The server was not touched, so other devices keep working.",
@@ -1009,10 +1018,14 @@ async fn finish_server(
             profile.host, profile.port
         )
     };
+    let protocol = match profile.transport {
+        Transport::Xhttp => "VLESS + REALITY + XHTTP (no domain, no certificate)",
+        Transport::Tcp => "VLESS + REALITY + XTLS-Vision over raw TCP (no domain, no certificate)",
+    };
     event!(Answer(
         "{headline}\n\n\
              | Parameter | Value |\n|:--|:--|\n\
-             | Protocol | VLESS + REALITY + XTLS-Vision (no domain, no certificate) |\n\
+             | Protocol | {protocol} |\n\
              | Camouflage (SNI) | `{}` |\n\
              | UUID | `{}` |\n\
              | Short ID | `{}` |\n\
@@ -1027,7 +1040,7 @@ async fn finish_server(
 }
 
 /// Installs / re-keys Xray on the VPS (idempotent, keeps existing keys unless `rotate`).
-async fn deploy_server(tx: &Sender<Bytes>, p: &InstallAction, action: &str) -> Result<Profile> {
+async fn deploy_server(tx: &Sender<Bytes>, p: &InstallAction, action: &str) -> Result<Server> {
     let env = install_env(p)?;
     let run =
         run_server_script_ok(tx, action, env, p.host.as_deref(), p.ssh_file.as_deref()).await?;
@@ -1106,6 +1119,7 @@ async fn client_status_text(tx: &Sender<Bytes>) -> String {
          | Parameter | Value |\n|:--|:--|\n\
          | Service `{UNIT_NAME}` | {} |\n\
          | TUN interface `{TUN_NAME}` | {} |\n\
+         | Transport | {} |\n\
          | Server | {} |\n\
          | Default route | {} |\n\
          | Via VPS | {} domains/IPs, {} processes |\n\
@@ -1119,6 +1133,9 @@ async fn client_status_text(tx: &Sender<Bytes>) -> String {
             "not installed"
         },
         if state.tun { "up" } else { "down" },
+        profile
+            .as_ref()
+            .map_or("-", |p| p.transport.as_str()),
         profile
             .as_ref()
             .map_or("not configured".to_string(), |p| format!(
@@ -1191,16 +1208,15 @@ async fn restart_client(tx: &Sender<Bytes>, verb: &str, force: bool) -> Result<S
 
 async fn uninstall_client(tx: &Sender<Bytes>) -> Result<()> {
     let script = utils::sudo_bash(&format!(
-        "systemctl disable --now {UNIT_NAME} >/dev/null 2>&1 || true\n\
-         rm -f /etc/systemd/system/{UNIT_NAME}.service\n\
-         rm -rf {ETC_DIR}\n\
+        "systemctl disable --now {UNIT_NAME} {LEGACY_UNIT_NAME} >/dev/null 2>&1 || true\n\
+         rm -f /etc/systemd/system/{UNIT_NAME}.service /etc/systemd/system/{LEGACY_UNIT_NAME}.service\n\
+         rm -rf {ETC_DIR} {LEGACY_ETC_DIR}\n\
          systemctl daemon-reload"
     ));
     let out = utils::run_client(tx, &script, utils::LONG).await?;
     if !out.success() {
         return Err(Error::Custom(format!("Uninstall failed: {}", failure_text(&out))).into());
     }
-    let _ = fs::remove_file(generated_config_path()).await;
     Ok(())
 }
 
@@ -1219,14 +1235,18 @@ async fn run_install(tx: &Sender<Bytes>, p: InstallAction, action: &str) -> Resu
     let local = load_profile().await.ok();
 
     if scope == Scope::Client {
-        // client only: the server must already be described in xray.toml
+        // client only: the server must already be described in proxy.toml
         local.as_ref().ok_or_else(no_server_error)?;
     } else {
         let forced =
-            action == "rotate" || p.port.is_some() || p.sni.is_some() || p.version.is_some();
+            action == "rotate"
+                || p.port.is_some()
+                || p.sni.is_some()
+                || p.transport.is_some()
+                || p.version.is_some();
 
         if !server_known(p.host.as_deref()).await {
-            // no SSH info anywhere: fine if xray.toml already describes a server and the client is wanted
+            // no SSH info anywhere: fine if proxy.toml already describes a server and the client is wanted
             if scope == Scope::Both && local.is_some() {
                 event!(Answer(
                     "ℹ️ No SSH access to the server is known, so the [server] section of `{}` is used as is.",
@@ -1426,7 +1446,7 @@ pub async fn handle_uninstall(tx: Sender<Bytes>, query: ToolQuery<ScopeAction>) 
     if scope != Scope::Server {
         match uninstall_client(&tx).await {
             Ok(()) => lines.push(
-                "✅ Client: service removed (the Xray binary and `xray.toml` were kept).".into(),
+                "✅ Client: service removed (the Xray binary and `proxy.toml` were kept).".into(),
             ),
             Err(e) => lines.push(format!("❌ Client: {e}")),
         }
@@ -1491,7 +1511,7 @@ pub async fn handle_stop(tx: Sender<Bytes>, _query: ToolQuery<NoArgs>) -> Result
     Ok(())
 }
 
-/// Quick path after hand-editing `xray.toml`: rebuild the client config, validate it and restart
+/// Quick path after hand-editing `proxy.toml`: rebuild the client config, validate it and restart
 /// ONLY the local client. The server (and every other device using it) is not touched.
 #[log()]
 pub async fn handle_refresh(tx: Sender<Bytes>, _query: ToolQuery<NoArgs>) -> Result<()> {
@@ -1500,7 +1520,8 @@ pub async fn handle_refresh(tx: Sender<Bytes>, _query: ToolQuery<NoArgs>) -> Res
         config_path().display()
     ))?;
 
-    // a broken xray.toml fails right here with the TOML error and its line
+    // a broken proxy.toml fails right here with the TOML error and its line
+    reload_config().await?;
     let (profile, rules) = split_config(load_config().await?)?;
     let state = restart_client(&tx, "restart", true).await?;
 
@@ -1527,9 +1548,13 @@ pub async fn handle_refresh(tx: Sender<Bytes>, _query: ToolQuery<NoArgs>) -> Res
 #[log()]
 pub async fn handle_link(tx: Sender<Bytes>, _query: ToolQuery<NoArgs>) -> Result<()> {
     let (profile, rules) = split_config(load_config().await?)?;
+    let share_link = profile.share_link(&rules.fingerprint, &rules.xhttp_mode);
     event!(Answer(
-        "Scan this QR code with your phone (the link inside is private, do not share it):\n```qrcode\n{}\n```",
-        profile.share_link(&rules.fingerprint)
+        "Scan this QR code with your phone (the link inside is private, do not share it):\n\
+        ```qrcode\n\
+        {share_link}\n\
+        ```\n\
+        > {share_link}",
     ))?;
     Ok(())
 }
@@ -1585,7 +1610,7 @@ fn describe_bucket(name: &str, b: &Bucket) -> String {
 }
 
 /// Shared rules editor behind the `rules`, `add_rule`, `remove_rule` and `set_default` tools.
-/// Edits `xray.toml` in place, so the user's comments and formatting survive.
+/// Edits `proxy.toml` and saves it.
 async fn rules_op(tx: &Sender<Bytes>, payload: RulesAction) -> Result<()> {
     let section = payload
         .section
@@ -1638,12 +1663,7 @@ async fn rules_op(tx: &Sender<Bytes>, payload: RulesAction) -> Result<()> {
                 return Err(Error::Custom("Missing `entries`.".into()).into());
             }
             let section = section.as_deref().unwrap_or("proxy");
-            let text = read_config_text().await?;
-            let (new_text, added, skipped) =
-                config::add_entries(&text, section, &entries).map_err(Error::Custom)?;
-            if !added.is_empty() {
-                write_config_text(&new_text).await?;
-            }
+            let (added, skipped) = edit_config(|p| p.add_entries(section, &entries)).await?;
             let mut msg = format!(
                 "Added to [{section}]: {}.",
                 if added.is_empty() {
@@ -1664,13 +1684,10 @@ async fn rules_op(tx: &Sender<Bytes>, payload: RulesAction) -> Result<()> {
             if entries.is_empty() {
                 return Err(Error::Custom("Missing `entries`.".into()).into());
             }
-            let text = read_config_text().await?;
-            let (new_text, removed) = config::remove_entries(&text, section.as_deref(), &entries)
-                .map_err(Error::Custom)?;
+            let removed = edit_config(|p| p.remove_entries(section.as_deref(), &entries)).await?;
             let mut msg = if removed.is_empty() {
                 "Nothing matched, the routing is unchanged.".to_string()
             } else {
-                write_config_text(&new_text).await?;
                 format!("Removed: {}.", removed.join(", "))
             };
             if !removed.is_empty() {
@@ -1680,9 +1697,7 @@ async fn rules_op(tx: &Sender<Bytes>, payload: RulesAction) -> Result<()> {
         }
         "set_default" => {
             let value = payload.value.as_deref().unwrap_or("");
-            let text = read_config_text().await?;
-            let new_text = config::set_default(&text, value).map_err(Error::Custom)?;
-            write_config_text(&new_text).await?;
+            edit_config(|p| p.set_default(value)).await?;
             let proxy = value.trim().eq_ignore_ascii_case("proxy");
             event!(Answer(
                 "Unmatched traffic now goes {}.\n{}",
@@ -1773,42 +1788,62 @@ mod tests {
         assert_eq!(process_variants("curl"), vec!["curl"]);
     }
 
-    fn sample_profile() -> Profile {
-        Profile {
+    fn sample_server(transport: Transport) -> Server {
+        Server {
             host: "203.0.113.7".into(),
             port: 443,
             uuid: "11111111-2222-3333-4444-555555555555".into(),
             public_key: "PUBKEY".into(),
             short_id: "abcd1234abcd1234".into(),
             sni: "www.microsoft.com".into(),
+            transport,
+            path: "/a1b2c3d4e5f6".into(),
             ssh_target: None,
             ssh_file: None,
         }
     }
 
-    /// The whole path the user cares about: edit `xray.toml`, get the matching client config.
-    #[test]
-    fn toml_routing_reaches_the_client_config() {
-        let text = config::set_server(config::TEMPLATE, &sample_profile()).unwrap();
-        let (text, _, _) = config::add_entries(
-            &text,
-            "proxy",
-            &config::split_entries("google.com process:telegram-desktop"),
-        )
-        .unwrap();
-        let (text, _, _) =
-            config::add_entries(&text, "direct", &config::split_entries("10.0.0.0/8")).unwrap();
-        let text = config::set_default(&text, "proxy").unwrap();
+    fn sample_rules() -> Rules {
+        let mut cfg = Proxy::default();
+        cfg.add_entries("proxy", &config::split_entries("google.com process:telegram-desktop"))
+            .unwrap();
+        cfg.add_entries("direct", &config::split_entries("10.0.0.0/8")).unwrap();
+        cfg.set_default("proxy").unwrap();
+        let rules = cfg.rules();
+        assert!(rules.warnings.is_empty(), "{:?}", rules.warnings);
+        rules
+    }
 
-        let cfg = config::parse(&text).unwrap();
-        assert!(cfg.rules.warnings.is_empty(), "{:?}", cfg.rules.warnings);
-        let (profile, rules) = (cfg.server.unwrap(), cfg.rules);
-        let (client, _warnings) = build_client_config(&profile, &rules, true, true);
+    /// The whole path the user cares about: routing lists in, matching client config out.
+    #[test]
+    fn routing_reaches_the_client_config() {
+        let (client, _) = build_client_config(&sample_server(Transport::Xhttp), &sample_rules(), true, true);
         let rendered = client.to_string();
 
         assert!(rendered.contains("domain:google.com"), "{rendered}");
         assert!(rendered.contains("telegram-desktop"), "{rendered}");
         assert!(rendered.contains("10.0.0.0/8"), "{rendered}");
         assert!(rendered.contains("203.0.113.7") && rendered.contains("PUBKEY"));
+    }
+
+    #[test]
+    fn xhttp_transport_builds_an_xhttp_client() {
+        let (client, _) = build_client_config(&sample_server(Transport::Xhttp), &sample_rules(), true, true);
+        let out = &client["outbounds"][0];
+        assert_eq!(out["streamSettings"]["network"], "xhttp");
+        assert_eq!(out["streamSettings"]["security"], "reality");
+        assert_eq!(out["streamSettings"]["xhttpSettings"]["path"], "/a1b2c3d4e5f6");
+        assert_eq!(out["streamSettings"]["xhttpSettings"]["mode"], "auto");
+        // the Vision flow is valid for raw TCP only
+        assert!(out["settings"]["vnext"][0]["users"][0].get("flow").is_none());
+    }
+
+    #[test]
+    fn tcp_transport_uses_vision() {
+        let (client, _) = build_client_config(&sample_server(Transport::Tcp), &sample_rules(), true, true);
+        let out = &client["outbounds"][0];
+        assert_eq!(out["streamSettings"]["network"], "tcp");
+        assert!(out["streamSettings"].get("xhttpSettings").is_none());
+        assert_eq!(out["settings"]["vnext"][0]["users"][0]["flow"], "xtls-rprx-vision");
     }
 }

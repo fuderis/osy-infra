@@ -1,6 +1,6 @@
 pub mod infra;
 pub mod tunnel;
-pub mod xray;
+pub mod proxy;
 
 use crate::prelude::*;
 
@@ -80,84 +80,85 @@ pub enum SkillKind {
     )]
     Tunnel,
 
-    /// Xray (VLESS + REALITY + XTLS-Vision, no domain or certificate): installs and repairs the VPS server and the local TUN client in one step, and manages the list of domains/processes that go through the VPS.
+    /// Proxy (Xray: VLESS + REALITY + XTLS-Vision over raw TCP by default, XHTTP as an alternative, no domain or certificate): installs and repairs the VPS server and the local TUN client in one step, and manages the list of domains/processes that go through the VPS.
     #[skill(
-        prompt = "To set everything up call `install` (VPS server + local client in one go). If the VPS already runs Xray, `install` joins it without touching it, so the same call sets up a second machine. If anything is broken, call `status`, then `restart` or `install` again: both repair the setup by themselves.\n\
-        All settings live in one portable TOML file (`~/.config/osy-infra/xray.toml`: [server], [settings], [routing] lists proxy/direct/block). Manage the lists with `add_rule` / `remove_rule` (domains, IPs, `process:<name>`), show them with `rules`, pick the default route with `set_default`. When the user edits the file by hand, call `refresh`: it rebuilds the client config and restarts only the local client, much faster than `restart`.\n\
-        Never edit Xray config files or systemd units, never run xray commands by hand and never create an empty config: the tools do all of it.\n\
-        If you ever have to run a shell command that needs root (systemctl, writing under /etc or /usr, installing packages), write it with `sudo` from the very first attempt, e.g. `sudo systemctl status xray`. Never try it without `sudo` first: the CLI asks the user for the password only for commands that start with `sudo`, and a bare command just fails with `permission denied`.\n\
+        prompt = "The default transport is raw TCP (VLESS + Vision, the fastest). If the user says that connections get cut or banned after a while (long TCP sessions are banned), or asks for XHTTP, run `install` with `transport=xhttp` (slower, but reliable); `transport=tcp` switches back. A plain `install` keeps the transport the server already has.\n\
+        To set everything up call `install` (VPS server + local client in one go). If the VPS already runs Xray, `install` joins it without touching it, so the same call sets up a second machine. If anything is broken, call `status`, then `restart` or `install` again: both repair the setup by themselves.\n\
+        All settings live in one portable TOML file (`~/.config/osy-infra/proxy.toml`: [server], [settings], [routing] lists proxy/direct/block). Manage the lists with `add_rule` / `remove_rule` (domains, IPs, `process:<name>`), show them with `rules`, pick the default route with `set_default`. When the user edits the file by hand, call `refresh`: it rebuilds the client config and restarts only the local client, much faster than `restart`.\n\
+        Never edit Xray config files or systemd units, never run xray commands by hand, never read or write files yourself and never create an empty config: the tools do all of it.\n\
+        If you ever have to run a shell command that needs root (systemctl, writing under /etc or /usr, installing packages), write it with `sudo` from the very first attempt, e.g. `sudo systemctl status osy-proxy`. Never try it without `sudo` first: the CLI asks the user for the password only for commands that start with `sudo`, and a bare command just fails with `permission denied`.\n\
         `uninstall` also removes Xray from the VPS: confirm with the user first unless they clearly asked for it.\n\
         Never print private keys. The share link (`link`) comes back as a ```qrcode block that the client renders as a QR code for a phone: show it to the user exactly as returned, without changing or unwrapping it."
     )]
     #[tool(
         name = "install",
-        description = "Sets up everything in one call: Xray (VLESS + REALITY + Vision) on the VPS over SSH and the local TUN client. If the VPS already runs a working Xray it is only joined (keys and UUID are reused, the server is not restarted), so this also sets up a second machine; a copied xray.toml with a [server] section works too. Otherwise the server is installed or repaired. Idempotent. Remembers the VPS in xray.toml, so `host` is needed only the first time. Use `only` to do just the server or just the client.",
-        action = "xray::InstallAction"
+        description = "Sets up everything in one call: Xray (VLESS + REALITY + Vision over raw TCP by default, `transport=xhttp` for XHTTP) on the VPS over SSH and the local TUN client. If the VPS already runs a working Xray it is only joined (keys and UUID are reused, the server is not restarted), so this also sets up a second machine; a copied proxy.toml with a [server] section works too. Otherwise the server is installed or repaired. Idempotent. Remembers the VPS in proxy.toml, so `host` is needed only the first time. Use `only` to do just the server or just the client.",
+        action = "proxy::InstallAction"
     )]
     #[tool(
         name = "status",
         description = "Shows the state of the local client and the VPS server, detects problems (empty or invalid config, unit pointing to the wrong config, port not listening) and says what to do next.",
-        action = "xray::ScopeAction"
+        action = "proxy::ScopeAction"
     )]
     #[tool(
         name = "restart",
-        description = "Restarts the client and the server, re-checking the config and systemd unit first (self-repair). Rebuilds the client config from the current xray.toml first.",
-        action = "xray::ScopeAction"
+        description = "Restarts the client and the server, re-checking the config and systemd unit first (self-repair). Rebuilds the client config from the current proxy.toml first.",
+        action = "proxy::ScopeAction"
     )]
     #[tool(
         name = "refresh",
-        description = "Fast way to apply a hand edit of xray.toml: rebuilds the client config from the file, validates it and restarts ONLY the local client (the VPS server is not touched).",
-        action = "xray::NoArgs"
+        description = "Fast way to apply a hand edit of proxy.toml: rebuilds the client config from the file, validates it and restarts ONLY the local client (the VPS server is not touched).",
+        action = "proxy::NoArgs"
     )]
     #[tool(
         name = "logs",
         description = "Shows recent log lines of the local client and of the VPS server.",
-        action = "xray::ScopeAction"
+        action = "proxy::ScopeAction"
     )]
     #[tool(
         name = "start",
         description = "Starts the local Xray client (TUN) with the current rules.",
-        action = "xray::NoArgs"
+        action = "proxy::NoArgs"
     )]
     #[tool(
         name = "stop",
         description = "Stops the local Xray client: all traffic goes directly again.",
-        action = "xray::NoArgs"
+        action = "proxy::NoArgs"
     )]
     #[tool(
         name = "rotate",
         description = "Issues a new UUID, REALITY keys and shortId on the server and reconfigures the local client. Old share links stop working.",
-        action = "xray::InstallAction"
+        action = "proxy::InstallAction"
     )]
     #[tool(
         name = "link",
         description = "Shows the vless:// share link of the saved server as a QR code (a ```qrcode block) to scan with a phone.",
-        action = "xray::NoArgs"
+        action = "proxy::NoArgs"
     )]
     #[tool(
         name = "uninstall",
-        description = "Removes the local client service and Xray from the VPS (removes the [server] section of xray.toml; the routing lists are kept). Destructive: use `only` to remove one side.",
-        action = "xray::ScopeAction"
+        description = "Removes the local client service and Xray from the VPS (removes the [server] section of proxy.toml; the routing lists are kept). Destructive: use `only` to remove one side.",
+        action = "proxy::ScopeAction"
     )]
     #[tool(
         name = "rules",
-        description = "Shows the routing lists from xray.toml (and its path): which domains, IPs and processes go through the VPS (proxy), bypass it (direct) or are blocked, plus the default for unmatched traffic.",
-        action = "xray::ListRulesAction"
+        description = "Shows the routing lists from proxy.toml (and its path): which domains, IPs and processes go through the VPS (proxy), bypass it (direct) or are blocked, plus the default for unmatched traffic.",
+        action = "proxy::ListRulesAction"
     )]
     #[tool(
         name = "add_rule",
         description = "Adds domains, IPs or `process:<name>` entries to the routing list (proxy by default, or direct/block). Applied live.",
-        action = "xray::AddRuleAction"
+        action = "proxy::AddRuleAction"
     )]
     #[tool(
         name = "remove_rule",
         description = "Removes entries from the routing list. Applied live.",
-        action = "xray::RemoveRuleAction"
+        action = "proxy::RemoveRuleAction"
     )]
     #[tool(
         name = "set_default",
         description = "Chooses what happens to traffic that matches no rule: `direct` (only listed traffic uses the VPS) or `proxy` (everything does). Applied live.",
-        action = "xray::SetDefaultAction"
+        action = "proxy::SetDefaultAction"
     )]
-    Xray,
+    Proxy,
 }
