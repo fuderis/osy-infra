@@ -1,3 +1,5 @@
+//! Agent error module.
+
 use crate::prelude::DynError;
 use macron::{Display, Error, From};
 

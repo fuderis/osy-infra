@@ -1,3 +1,5 @@
+//! Agent skills module.
+
 pub mod infra;
 pub mod proxy;
 pub mod tunnel;

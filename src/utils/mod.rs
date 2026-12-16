@@ -1,3 +1,5 @@
+//! Helper methods module.
+
 pub mod client;
 pub use client::*;
 

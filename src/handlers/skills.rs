@@ -1,3 +1,5 @@
+//! Agent skills handling (`skills/tools list`, `tool call`).
+
 use crate::{prelude::*, skills::SkillKind};
 use osy_share::{SkillExt, ToolQuery};
 
