@@ -1,28 +1,11 @@
-//! Agent configuration.
-//!
-//! * [`Config`] — the agent's own `config.toml` (currently empty).
-//! * [`Proxy`]  — the portable proxy configuration `proxy.toml`: the server profile written by
-//!   `install`, the client settings and the routing lists. It is an `atoman` config like [`Config`]
-//!   (the library reads and writes the file), so the `proxy` skill never touches the file system
-//!   itself. Edit the file by hand and call the `refresh` tool to apply it.
-//!
-//! Everything here is plain data and text logic (no I/O), so it is unit-tested on its own.
+//! Xray proxy configuration.
 
 use crate::prelude::*;
 
 use std::net::IpAddr;
 
-/// Agent configuration.
-#[atoman::config]
-#[derive(Default, Clone, Debug, Serialize, Deserialize)]
-pub struct Config {}
-
 /// Routing sections, in the order they are checked.
 pub const SECTIONS: [&str; 3] = ["proxy", "direct", "block"];
-
-// ---------------------------------------------------------------------------
-// proxy.toml
-// ---------------------------------------------------------------------------
 
 /// Portable proxy configuration (`~/.config/osy-infra/proxy.toml`).
 ///
@@ -513,12 +496,18 @@ mod tests {
     fn serialized_file_roundtrips() {
         let mut p = Proxy::default();
         p.server = Some(server());
-        p.add_entries("proxy", &split_entries("youtube.com process:telegram-desktop"))
-            .unwrap();
+        p.add_entries(
+            "proxy",
+            &split_entries("youtube.com process:telegram-desktop"),
+        )
+        .unwrap();
         p.set_default("proxy").unwrap();
 
         let text = toml::to_string_pretty(&p).unwrap();
-        assert!(text.contains("[server]") && text.contains("transport = \"xhttp\""), "{text}");
+        assert!(
+            text.contains("[server]") && text.contains("transport = \"xhttp\""),
+            "{text}"
+        );
         assert!(text.contains("ssh = \"root@203.0.113.7\""), "{text}");
         assert!(!text.contains("ssh_key"), "{text}");
         let back = parse(&text);
@@ -537,7 +526,10 @@ mod tests {
         let s = p.server.unwrap();
         assert_eq!(s.transport, Transport::Tcp);
         assert!(s.path.is_empty());
-        assert!(s.share_link("chrome", "auto").contains("flow=xtls-rprx-vision&type=tcp"));
+        assert!(
+            s.share_link("chrome", "auto")
+                .contains("flow=xtls-rprx-vision&type=tcp")
+        );
     }
 
     #[test]
@@ -555,7 +547,9 @@ mod tests {
 
     #[test]
     fn broken_toml_reports_a_line() {
-        let err = toml::from_str::<Proxy>("[routing\nproxy = ").unwrap_err().to_string();
+        let err = toml::from_str::<Proxy>("[routing\nproxy = ")
+            .unwrap_err()
+            .to_string();
         assert!(err.contains("line 1") || err.contains("1:"), "{err}");
         assert!(toml::from_str::<Proxy>("[settings]\ndefault = \"maybe\"\n").is_err());
         // an incomplete [server] is an error, not a silently ignored section
@@ -564,12 +558,30 @@ mod tests {
 
     #[test]
     fn classify_entries() {
-        assert_eq!(classify("YouTube.com"), Some(Entry::Domain("domain:youtube.com".into())));
-        assert_eq!(classify("*.youtube.com"), Some(Entry::Domain("domain:youtube.com".into())));
-        assert_eq!(classify("geosite:openai"), Some(Entry::Domain("geosite:openai".into())));
-        assert_eq!(classify("91.108.4.0/22"), Some(Entry::Ip("91.108.4.0/22".into())));
-        assert_eq!(classify("geoip:telegram"), Some(Entry::Ip("geoip:telegram".into())));
-        assert_eq!(classify("process:firefox"), Some(Entry::Process("firefox".into())));
+        assert_eq!(
+            classify("YouTube.com"),
+            Some(Entry::Domain("domain:youtube.com".into()))
+        );
+        assert_eq!(
+            classify("*.youtube.com"),
+            Some(Entry::Domain("domain:youtube.com".into()))
+        );
+        assert_eq!(
+            classify("geosite:openai"),
+            Some(Entry::Domain("geosite:openai".into()))
+        );
+        assert_eq!(
+            classify("91.108.4.0/22"),
+            Some(Entry::Ip("91.108.4.0/22".into()))
+        );
+        assert_eq!(
+            classify("geoip:telegram"),
+            Some(Entry::Ip("geoip:telegram".into()))
+        );
+        assert_eq!(
+            classify("process:firefox"),
+            Some(Entry::Process("firefox".into()))
+        );
         assert_eq!(classify("nonsense"), None);
         assert_eq!(classify("process:"), None);
     }
@@ -588,7 +600,9 @@ mod tests {
         assert!(p.rules().warnings.is_empty());
 
         // the equivalent spelling is recognised as a duplicate
-        let (added, skipped) = p.add_entries("proxy", &["domain:google.com".into()]).unwrap();
+        let (added, skipped) = p
+            .add_entries("proxy", &["domain:google.com".into()])
+            .unwrap();
         assert!(added.is_empty() && skipped.len() == 1);
 
         let removed = p
@@ -610,7 +624,15 @@ mod tests {
                 &split_entries("YouTube.com *.Example.org full:api.x.com geosite:openai"),
             )
             .unwrap();
-        assert_eq!(added, ["youtube.com", "example.org", "full:api.x.com", "geosite:openai"]);
+        assert_eq!(
+            added,
+            [
+                "youtube.com",
+                "example.org",
+                "full:api.x.com",
+                "geosite:openai"
+            ]
+        );
         assert_eq!(p.rules().proxy.domains.len(), 4);
     }
 
@@ -621,7 +643,10 @@ mod tests {
         p.settings.xhttp_mode = "fast".into();
         p.settings.fingerprint = " ".into();
         let w = p.rules().warnings;
-        assert!(w.iter().any(|m| m.contains("cannot understand `???`")), "{w:?}");
+        assert!(
+            w.iter().any(|m| m.contains("cannot understand `???`")),
+            "{w:?}"
+        );
         assert!(w.iter().any(|m| m.contains("xhttp_mode")), "{w:?}");
         assert!(w.iter().any(|m| m.contains("fingerprint")), "{w:?}");
     }
@@ -629,13 +654,28 @@ mod tests {
     #[test]
     fn share_links() {
         let l = server().share_link("chrome", "auto");
-        assert!(l.starts_with("vless://11111111-2222-3333-4444-555555555555@203.0.113.7:443?"), "{l}");
-        assert!(l.contains("type=xhttp&path=%2Fa1b2c3d4e5f6&mode=auto"), "{l}");
-        assert!(l.contains("pbk=PUBKEY") && l.contains("fp=chrome") && l.ends_with("#osy-203.0.113.7"), "{l}");
-        assert!(!l.contains("flow="), "XHTTP must not use the Vision flow: {l}");
+        assert!(
+            l.starts_with("vless://11111111-2222-3333-4444-555555555555@203.0.113.7:443?"),
+            "{l}"
+        );
+        assert!(
+            l.contains("type=xhttp&path=%2Fa1b2c3d4e5f6&mode=auto"),
+            "{l}"
+        );
+        assert!(
+            l.contains("pbk=PUBKEY") && l.contains("fp=chrome") && l.ends_with("#osy-203.0.113.7"),
+            "{l}"
+        );
+        assert!(
+            !l.contains("flow="),
+            "XHTTP must not use the Vision flow: {l}"
+        );
 
         let mut tcp = server();
         tcp.transport = Transport::Tcp;
-        assert!(tcp.share_link("chrome", "auto").contains("flow=xtls-rprx-vision&type=tcp"));
+        assert!(
+            tcp.share_link("chrome", "auto")
+                .contains("flow=xtls-rprx-vision&type=tcp")
+        );
     }
 }

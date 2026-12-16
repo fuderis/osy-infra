@@ -1,6 +1,6 @@
 pub mod infra;
-pub mod tunnel;
 pub mod proxy;
+pub mod tunnel;
 
 use crate::prelude::*;
 
@@ -80,7 +80,7 @@ pub enum SkillKind {
     )]
     Tunnel,
 
-    /// Proxy (Xray: VLESS + REALITY + XTLS-Vision over raw TCP by default, XHTTP as an alternative, no domain or certificate): installs and repairs the VPS server and the local TUN client in one step, and manages the list of domains/processes that go through the VPS.
+    /// Proxy client management (Xray: VLESS + REALITY + XTLS-Vision or XHTTP).
     #[skill(
         prompt = "The default transport is raw TCP (VLESS + Vision, the fastest). If the user says that connections get cut or banned after a while (long TCP sessions are banned), or asks for XHTTP, run `install` with `transport=xhttp` (slower, but reliable); `transport=tcp` switches back. A plain `install` keeps the transport the server already has.\n\
         To set everything up call `install` (VPS server + local client in one go). If the VPS already runs Xray, `install` joins it without touching it, so the same call sets up a second machine. If anything is broken, call `status`, then `restart` or `install` again: both repair the setup by themselves.\n\
