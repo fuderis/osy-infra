@@ -10,7 +10,7 @@ pub use osy_share::{CommandResult, Dialog, Event, Id, ScriptLang::*, ToolQuery};
 
 // Basic primitives
 pub use atoman::{
-    DynError, Result, StdResult,
+    ConfigExt, DynError, Result, StdResult,
     logger::{LogExt, Logger, Span, error, info, log, warn},
     shared::{SharedMap, SharedSet},
     state::{State, StateGuard},

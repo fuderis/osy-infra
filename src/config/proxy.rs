@@ -2,6 +2,7 @@
 
 use crate::prelude::*;
 
+use atoman::Config;
 use std::net::IpAddr;
 
 /// Routing sections, in the order they are checked.
@@ -39,8 +40,7 @@ pub const SECTIONS: [&str; 3] = ["proxy", "direct", "block"];
 /// `regexp:\.ru$`, `geosite:openai`, `91.108.4.0/22` (IP / CIDR), `geoip:telegram`,
 /// `process:telegram-desktop` (every connection of that process; also an absolute path, a folder
 /// ending with `/` matches everything inside).
-#[atoman::config]
-#[derive(Default, Clone, Debug, Serialize, Deserialize)]
+#[derive(Default, Clone, Debug, Serialize, Deserialize, Config)]
 #[serde(default)]
 pub struct Proxy {
     /// `None` until `install` (or a copied file) provides the `[server]` section.

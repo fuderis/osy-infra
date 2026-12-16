@@ -173,7 +173,7 @@ async fn edit_config<R>(f: impl FnOnce(&mut Proxy) -> StdResult<R, String>) -> R
     let mut guard = Proxy::lock().await;
     let mut draft: Proxy = Proxy::clone(&guard);
     let out = f(&mut draft).map_err(Error::Custom)?;
-    **guard = draft;
+    *guard = draft;
     guard.save().await?;
     Ok(out)
 }
@@ -585,10 +585,10 @@ echo OSY_APPLIED"#
     match out.code {
         Some(0) => {}
         Some(21) => {
-            return Err(
-                Error::Custom("Xray is not installed locally. Run the `install` tool.".into())
-                    .into(),
-            );
+            return Err(Error::Custom(
+                "Xray is not installed locally. Run the `install` tool.".into(),
+            )
+            .into());
         }
         Some(22) => {
             return Err(Error::Custom(format!(
@@ -1133,9 +1133,7 @@ async fn client_status_text(tx: &Sender<Bytes>) -> String {
             "not installed"
         },
         if state.tun { "up" } else { "down" },
-        profile
-            .as_ref()
-            .map_or("-", |p| p.transport.as_str()),
+        profile.as_ref().map_or("-", |p| p.transport.as_str()),
         profile
             .as_ref()
             .map_or("not configured".to_string(), |p| format!(
@@ -1238,12 +1236,11 @@ async fn run_install(tx: &Sender<Bytes>, p: InstallAction, action: &str) -> Resu
         // client only: the server must already be described in proxy.toml
         local.as_ref().ok_or_else(no_server_error)?;
     } else {
-        let forced =
-            action == "rotate"
-                || p.port.is_some()
-                || p.sni.is_some()
-                || p.transport.is_some()
-                || p.version.is_some();
+        let forced = action == "rotate"
+            || p.port.is_some()
+            || p.sni.is_some()
+            || p.transport.is_some()
+            || p.version.is_some();
 
         if !server_known(p.host.as_deref()).await {
             // no SSH info anywhere: fine if proxy.toml already describes a server and the client is wanted
@@ -1805,9 +1802,13 @@ mod tests {
 
     fn sample_rules() -> Rules {
         let mut cfg = Proxy::default();
-        cfg.add_entries("proxy", &config::split_entries("google.com process:telegram-desktop"))
+        cfg.add_entries(
+            "proxy",
+            &config::split_entries("google.com process:telegram-desktop"),
+        )
+        .unwrap();
+        cfg.add_entries("direct", &config::split_entries("10.0.0.0/8"))
             .unwrap();
-        cfg.add_entries("direct", &config::split_entries("10.0.0.0/8")).unwrap();
         cfg.set_default("proxy").unwrap();
         let rules = cfg.rules();
         assert!(rules.warnings.is_empty(), "{:?}", rules.warnings);
@@ -1817,7 +1818,12 @@ mod tests {
     /// The whole path the user cares about: routing lists in, matching client config out.
     #[test]
     fn routing_reaches_the_client_config() {
-        let (client, _) = build_client_config(&sample_server(Transport::Xhttp), &sample_rules(), true, true);
+        let (client, _) = build_client_config(
+            &sample_server(Transport::Xhttp),
+            &sample_rules(),
+            true,
+            true,
+        );
         let rendered = client.to_string();
 
         assert!(rendered.contains("domain:google.com"), "{rendered}");
@@ -1828,22 +1834,38 @@ mod tests {
 
     #[test]
     fn xhttp_transport_builds_an_xhttp_client() {
-        let (client, _) = build_client_config(&sample_server(Transport::Xhttp), &sample_rules(), true, true);
+        let (client, _) = build_client_config(
+            &sample_server(Transport::Xhttp),
+            &sample_rules(),
+            true,
+            true,
+        );
         let out = &client["outbounds"][0];
         assert_eq!(out["streamSettings"]["network"], "xhttp");
         assert_eq!(out["streamSettings"]["security"], "reality");
-        assert_eq!(out["streamSettings"]["xhttpSettings"]["path"], "/a1b2c3d4e5f6");
+        assert_eq!(
+            out["streamSettings"]["xhttpSettings"]["path"],
+            "/a1b2c3d4e5f6"
+        );
         assert_eq!(out["streamSettings"]["xhttpSettings"]["mode"], "auto");
         // the Vision flow is valid for raw TCP only
-        assert!(out["settings"]["vnext"][0]["users"][0].get("flow").is_none());
+        assert!(
+            out["settings"]["vnext"][0]["users"][0]
+                .get("flow")
+                .is_none()
+        );
     }
 
     #[test]
     fn tcp_transport_uses_vision() {
-        let (client, _) = build_client_config(&sample_server(Transport::Tcp), &sample_rules(), true, true);
+        let (client, _) =
+            build_client_config(&sample_server(Transport::Tcp), &sample_rules(), true, true);
         let out = &client["outbounds"][0];
         assert_eq!(out["streamSettings"]["network"], "tcp");
         assert!(out["streamSettings"].get("xhttpSettings").is_none());
-        assert_eq!(out["settings"]["vnext"][0]["users"][0]["flow"], "xtls-rprx-vision");
+        assert_eq!(
+            out["settings"]["vnext"][0]["users"][0]["flow"],
+            "xtls-rprx-vision"
+        );
     }
 }

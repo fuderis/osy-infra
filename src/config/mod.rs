@@ -10,8 +10,8 @@ pub mod proxy;
 pub use proxy::*;
 
 use crate::prelude::*;
+use atoman::Config;
 
 /// Agent configuration.
-#[atoman::config]
-#[derive(Default, Clone, Debug, Serialize, Deserialize)]
+#[derive(Default, Clone, Debug, Serialize, Deserialize, Config)]
 pub struct Config {}
